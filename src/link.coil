@@ -54,15 +54,19 @@
                  :constant constant
                  :value (if (or (= constant 1) (= constant 3)) (ask/ask a ask/FIELD-VALUE h 0) 0))))))
 
-;;; A method that is called. `bound`: whatever the receiver, this one runs. `hidden`: it
-;;; takes something the bytecode does not show. `nothing`: it is Object's constructor.
-(defstruct Callee [(known bool) (handle i64) (bound bool) (hidden bool) (nothing bool)])
+;;; A method that is called. `bound`: whatever the receiver, this one runs. `static`: it is
+;;; given no receiver, though the instruction may have one: a call of a method handle and an
+;;; invokedynamic are of a method the JVM made for them, which takes that as it does the
+;;; others, and last the object `appendix`, unless that is -1. `nothing`: it is Object's
+;;; constructor.
+(defstruct Callee [(known bool) (handle i64) (bound bool) (static bool) (appendix i64) (nothing bool)])
 
 (defn callee-at [(a (ptr ask/Asker)) (method i64) (entry i64) (op i64)] (-> Callee)
   (let [h (ask/ask a ask/CALLEE-AT method (+ (* entry 256) op))]
     (if (< h 0)
-        (Callee :known false :handle h :bound false :hidden false :nothing false)
-        (Callee :known true :handle h :bound (= (ask/ask a ask/CALLEE-FACT h 0) 1) :hidden (= (ask/ask a ask/CALLEE-FACT h 1) 1)
+        (Callee :known false :handle h :bound false :static false :appendix -1 :nothing false)
+        (Callee :known true :handle h :bound (= (ask/ask a ask/CALLEE-FACT h 0) 1) :static (= (ask/ask a ask/CALLEE-FACT h 1) 1)
+                :appendix (if (or (= op 182) (= op bc/INVOKEDYNAMIC)) (ask/ask a ask/APPENDIX method (+ (* entry 256) op)) -1)
                 :nothing (= (ask/ask a ask/CALLEE-FACT h 2) 1)))))
 
 ;;; A type. `size` is that of an object `new` makes at once, or 0; `check` where in a

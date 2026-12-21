@@ -135,7 +135,7 @@ public final class Glue extends JVMCIServiceLocator {
         static final int ENTRY_BCI = 1, MAX_LOCALS = 2, MAX_STACK = 3, IS_STATIC = 4, HANDLERS = 5, ID = 6, SYNCHRONIZED = 7,
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
-            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25;
+            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26;
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7;
 
@@ -206,21 +206,25 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 case CALLEE_AT: {
                     int opcode = (int) (b & 255);
-                    if (opcode == 186) return -1;
                     JavaMethod m = method(a).getConstantPool().lookupMethod((int) (b >> 8), opcode, method(a));
                     if (!(m instanceof HotSpotResolvedJavaMethod)) return -1;
                     HotSpotResolvedJavaMethod r = (HotSpotResolvedJavaMethod) m;
+                    // What stands for the call of a method handle or an invokedynamic, once linked.
+                    if (opcode == 186 || (opcode == 182 && r.isStatic())) return handle(r);
                     if (r.isStatic() != (opcode == 184) || (r.isStatic() && !r.getDeclaringClass().isInitialized())) return -1;
                     return handle(r);
                 }
                 case CALLEE_FACT: switch ((int) b) {
                     // Whether whatever receiver it is called on, this is what runs.
                     case 0: return method(a).canBeStaticallyBound() ? 1 : 0;
-                    // Whether a call of it takes something the bytecode does not show.
-                    case 1: return method(a).getDeclaringClass().getName().equals("Ljava/lang/invoke/MethodHandle;")
-                        || method(a).getDeclaringClass().getName().equals("Ljava/lang/invoke/VarHandle;") ? 1 : 0;
+                    case 1: return method(a).isStatic() ? 1 : 0;
                     case 2: return method(a).isJavaLangObjectInit() ? 1 : 0;
                     default: throw new IllegalArgumentException("no fact " + b + " of a method that is called");
+                }
+                // What call b in a passes after what the bytecode does, or -1 for nothing.
+                case APPENDIX: {
+                    JavaConstant c = method(a).getConstantPool().lookupAppendix((int) (b >> 8), (int) (b & 255));
+                    return c == null || c.isNull() ? -1 : handle(c);
                 }
                 case TYPE_AT: {
                     JavaType t = method(a).getConstantPool().lookupType((int) (b >> 8), (int) (b & 255));

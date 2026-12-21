@@ -25,7 +25,7 @@
 (import "jvm.calls" :as calls)
 (import "jvm.locks" :as locks)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build value-kind? Lock catches? leaf-call! words wanted? Method Vm Slot Poll Unwritten NOTHING constant-at code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [Build value-kind? Lock catches? leaf-call! leaf-value! words wanted? Method Vm Slot Poll Unwritten NOTHING constant-at code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -59,7 +59,7 @@
     ; The one quotient that does not fit, of the least by -1, is the least, as Java has it,
     ; and its remainder 0.
     (if (< o 0)
-        (do (decline! b "frem and drem are not compiled yet") (give! b kind x))
+        (let [values [x y]] (give! b kind (leaf-value! b (if (= kind bc/FLOAT) (.frem (.vm b)) (.drem (.vm b))) (type-of kind) values)))
         (give! b kind (if (or (= o cop/OP-SDIV) (= o cop/OP-SREM)) (divide! b o kind x y) (op2! b o kind x y))))))
 
 ;;; x / y or x % y, y not 0, with the least divided by -1 as Java says, whatever CIR says.
@@ -326,7 +326,7 @@
       (and (>= op bc/IRETURN) (<= op bc/ARETURN)) (do (return! b (local-kind (- op (- bc/IRETURN bc/ILOAD)) bc/ILOAD)) (set! on false))
       (= op bc/RETURN) (do (return! b bc/VOID) (set! on false))
       (and (>= op bc/GETSTATIC) (<= op 181)) (set! on (objects/field! b at op))
-      (and (>= op 182) (<= op 185)) (set! on (calls/call! b at op))
+      (and (>= op 182) (<= op bc/INVOKEDYNAMIC)) (set! on (calls/call! b at op))
       (= op bc/NEW) (set! on (objects/new! b at))
       (or (= op 188) (= op 189)) (set! on (objects/array! b at op))
       (= op bc/MULTIANEWARRAY) (set! on (objects/arrays! b at))
@@ -347,8 +347,7 @@
   (cond (= i 0) cir/P-EQ (= i 1) cir/P-NE (= i 2) cir/P-SLT (= i 3) cir/P-SGE (= i 4) cir/P-SGT :else cir/P-SLE))
 
 (defn opcode-reason [(op i64)] (-> String)
-  (cond (= op bc/INVOKEDYNAMIC) "invokedynamic is not compiled yet"
-        :else "an instruction that is not compiled yet"))
+  "an instruction that is not compiled yet")
 
 ;;; athrow: out of the method, if nothing in it catches anything; what is caught, and what a
 ;;; debugger wants to see, the interpreter throws.
@@ -485,15 +484,16 @@
         m (.method b)]
     (cir/reset! f "method")
     (cir/set-block! f (cir/new-block! f))
-    (when (not (calls/fits? (slice (.arguments m)))) (decline! b "more arguments than go in registers"))
-    ; HotSpot passes Java's first int in the second register, and the eighth in the first.
+    ; HotSpot passes Java's first int in the second register, and the eighth in the first;
+    ; what there is no register for as C does, but each in a word of its own.
     (let [last (cir/arg! f cop/T-I64 false)
           (mut slot) 0]
       (for [i (range 0 (len (.arguments m)))]
         (let [kind (cast i64 (get (.arguments m) i))
-              a (if (= (calls/register-of (slice (.arguments m)) i) (: 0 u32))
-                    last
-                    (cir/arg! f (if (= kind bc/INT) cop/T-I64 (type-of kind)) false))]
+              place (calls/place-of (slice (.arguments m)) i)
+              a (cond (= place (: 0 u32)) last
+                      (cir/af-stacked? place) (calls/from-word! b kind (cir/arg-flagged! f cop/T-I64 false place))
+                      :else (cir/arg! f (if (= kind bc/INT) cop/T-I64 (type-of kind)) false))]
           (store! b slot kind (cond (= kind bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 a 0)
                                     (= kind bc/OBJECT) (tracked! b a)
                                     :else a))

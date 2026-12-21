@@ -68,7 +68,7 @@
   [(polling-page i64) (disarmed i64) (barrier u64) (deopt u64) (deopt-thrown u64) (bang i64)
    (exception i64) (exception-pc i64) (unwind u64) (klass-offset i64) (klass-shift i64) (klass-base i64) (miss u64)
    (unverified i64) (loop-entry i64) (static i64) (special i64) (virtual i64) (interface i64)
-   (verified i64) (frame-complete i64) (barrier-patch i64) (poll i64) (exceptions i64) (deopt-entry i64)])
+   (verified i64) (frame-complete i64) (barrier-patch i64) (poll i64) (exceptions i64) (deopt-entry i64) (handles-entry i64)])
 
 (defn vm-of [(a (ptr ask/Asker)) (made stubs/Stubs)] (-> Vm)
   (let [poll-data (ask/needed a ask/FIELD "JavaThread::_poll_data")
@@ -99,7 +99,8 @@
         :barrier-patch (ask/needed a ask/CONSTANT "CodeInstaller::ENTRY_BARRIER_PATCH")
         :poll (ask/needed a ask/CONSTANT "CodeInstaller::POLL_FAR")
         :exceptions (ask/needed a ask/CONSTANT "CodeInstaller::EXCEPTION_HANDLER_ENTRY")
-        :deopt-entry (ask/needed a ask/CONSTANT "CodeInstaller::DEOPT_HANDLER_ENTRY"))))
+        :deopt-entry (ask/needed a ask/CONSTANT "CodeInstaller::DEOPT_HANDLER_ENTRY")
+        :handles-entry (ask/needed a ask/CONSTANT "CodeInstaller::DEOPT_MH_HANDLER_ENTRY"))))
 
 ;;; What the compile puts in the code of the VM's.
 (defn compile-vm [(a (ptr ask/Asker)) (vm Vm) (made stubs/Stubs)] (-> build/Vm)
@@ -147,6 +148,7 @@
               :dirty-buffer (of-regions a regions "dirty_card_queue_buffer_offset")
               :note-old (if regions (function a "JVMCIRuntime::write_barrier_pre") (: 0 u64))
               :note-card (if regions (function a "JVMCIRuntime::write_barrier_post") (: 0 u64))
+              :frem (function a "SharedRuntime::frem") :drem (function a "SharedRuntime::drem")
               :lock (function a "JVMCIRuntime::monitorenter") :unlock (function a "JVMCIRuntime::monitorexit")
               :locks-held (ask/needed a ask/FIELD "JavaThread::_held_monitor_count")
               :page (ask/needed a ask/FIELD "CompilerToVM::Data::vm_page_size")
@@ -293,6 +295,10 @@
                 (a64/store! (mut code) (: 0 u32) a64/THREAD (.exception vm))
                 (a64/go! (mut code) (.deopt-thrown vm))))
         (site! (mut sites) (mut count) MARK (len code) (.deopt-entry vm))
+        (a64/word! (mut code) (a64/near-address a64/LR))
+        (a64/go! (mut code) (.deopt vm))
+        ; HotSpot wants another for the calls of method handles.
+        (site! (mut sites) (mut count) MARK (len code) (.handles-entry vm))
         (a64/word! (mut code) (a64/near-address a64/LR))
         (a64/go! (mut code) (.deopt vm))
         (veneers! (mut code) out body c)

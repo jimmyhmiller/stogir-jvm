@@ -9,7 +9,7 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [Build Stop JAVA STATIC SPECIAL VIRTUAL INTERFACE NOTHING code-of decline! type-of tracked! give! take! peek op1! word!
+(import "jvm.build" :use [Build Stop JAVA STATIC SPECIAL VIRTUAL INTERFACE NOTHING code-of decline! type-of tracked! give! take! peek op1! word! object!
                           not-null! trap! stop! live-at])
 
 ;;; Every register but those HotSpot keeps: Java code saves none for what calls it.
@@ -21,48 +21,53 @@
 (const AFTER 12)
 (const CACHE 12)
 
-;;; Where argument `i` of `arguments` goes, or none if there is no register left for it:
-;;; the ints from x1, then x0; the floating ones from v0.
-(defn register-of [(arguments (slice u8)) (i i64)] (-> u32)
+;;; Where argument `i` of `arguments` goes: the ints from x1, then x0; the floating ones
+;;; from v0; those there is no register left for on the stack, a word each.
+(defn place-of [(arguments (slice u8)) (i i64)] (-> u32)
   (let [(mut ints) 0 (mut floats) 0
         floating (floating? (get arguments i))]
     (for [k (range 0 i)] (if (floating? (get arguments k)) (set! floats (+ floats 1)) (set! ints (+ ints 1))))
     (if floating
-        (if (< floats 8) (cast u32 (+ 32 floats)) (cir/none))
-        (if (< ints 8) (cast u32 (% (+ ints 1) 8)) (cir/none)))))
+        (if (< floats 8) (cast u32 (+ 32 floats)) (cir/af-stacked 8))
+        (if (< ints 8) (cast u32 (% (+ ints 1) 8)) (cir/af-stacked 8)))))
 (defn floating? [(k u8)] (-> bool) (or (= (cast i64 k) bc/FLOAT) (= (cast i64 k) bc/DOUBLE)))
-(defn fits? [(arguments (slice u8))] (-> bool)
-  (let [(mut ok) true]
-    (for [i (range 0 (len arguments))] (when (= (register-of arguments i) (cir/none)) (set! ok false)))
-    ok))
 
-;;; invokevirtual, invokespecial, invokestatic and invokeinterface. Whether the code goes on.
+;;; A value as the word it is on the stack, and back.
+(defn as-word! [(b (ptr Build)) (k i64) (v u32)] (-> u32)
+  (cond (= k bc/DOUBLE) (op1! b cop/OP-BITCAST cop/T-I64 v 0)
+        (= k bc/FLOAT) (op1! b cop/OP-BITCAST cop/T-I64 v 0)
+        :else v))
+(defn from-word! [(b (ptr Build)) (k i64) (w u32)] (-> u32)
+  (if (floating? (cast u8 k)) (op1! b cop/OP-BITCAST (type-of k) w 0) w))
+
+;;; The instructions that call. Whether the code goes on.
 (defn call! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
-  (let [callee (link/callee-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)]
+  (let [callee (link/callee-at (.asker b) 0 (if (= op bc/INVOKEDYNAMIC) (bc/s4 (code-of b) (+ at 1)) (bc/u2 (code-of b) (+ at 1))) op)]
     (cond (not (.known callee)) (do (trap! b at (.unresolved-trap (.vm b))) false)
-          (.hidden callee) (do (decline! b "calls of method handles are not compiled yet") false)
           :else (known-call! b at op callee))))
 
 (defn known-call! [(b (ptr Build)) (at i64) (op i64) (callee link/Callee)] (-> bool)
   (let [heap (malloc-allocator)
-        static (= op 184)
+        static (.static callee)
         (mut s) (link/signature (.asker b) (.handle callee) (not static))
         arguments (slice (.arguments s))
-        n (len arguments)
+        all (len arguments)
+        extra (!= (.appendix callee) -1)
+        n (if extra (- all 1) all)                               ; those on the stack
         how (cond static STATIC (or (= op 183) (.bound callee)) SPECIAL (= op 185) INTERFACE :else VIRTUAL)
         by-class (or (= how VIRTUAL) (= how INTERFACE))
         (mut values) (ArrayList::new [u32] heap)
         (mut registers) (ArrayList::new [u32] heap)
-        (mut code) (ArrayList::new [u8] heap)
-        fits (fits? arguments)]
-    (when (not fits) (decline! b "a call with more arguments than go in registers"))
-    (when (not static) (not-null! b at (peek b (- n 1) bc/OBJECT)))
-    (for [i (range 0 n)]
-      (let [k (cast i64 (get arguments i))]
-        (push! (mut values) (word! b k (peek b (- n (+ i 1)) k)))
-        (push! (mut registers) (register-of arguments i))))
+        (mut code) (ArrayList::new [u8] heap)]
+    (when (or (not static) (= op 182)) (not-null! b at (peek b (- n 1) bc/OBJECT)))
+    (for [i (range 0 all)]
+      (let [k (cast i64 (get arguments i))
+            place (place-of arguments i)
+            v (if (= i n) (object! b (.appendix callee)) (word! b k (peek b (- n (+ i 1)) k)))]
+        (push! (mut values) (if (cir/af-stacked? place) (as-word! b k v) v))
+        (push! (mut registers) place)))
     (for [i (range 0 n)] (take! b (cast i64 (get arguments (- n (+ i 1))))))
-    (when (and fits (not (.nothing callee)))
+    (when (not (.nothing callee))
       (when by-class (a64/parts! (mut code) (: 9 u32) (cast u64 (.no-klass (.vm b))) 3))
       (a64/bl! (mut code))
       (a64/nop! (mut code))
@@ -81,4 +86,4 @@
     (free! (mut values))
     (free! (mut registers))
     (free! (mut code))
-    fits))
+    true))

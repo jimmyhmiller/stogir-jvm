@@ -86,6 +86,7 @@
    (regions bool) (cards i64) (card-shift i64) (region-shift i64) (young i64)
    (marking i64) (marked-index i64) (marked-buffer i64) (dirty-index i64) (dirty-buffer i64)
    (note-old u64) (note-card u64)
+   (frem u64) (drem u64)
    (lock u64) (unlock u64) (locks-held i64) (page i64)       ; and where the thread counts its locks
    (stack-locks bool)                ; that it locks as `lock!` does
    (unhook u64)                      ; what is told that a running method's locals were taken over
@@ -284,6 +285,9 @@
 
 ;;; A call of `entry` in the VM, which needs no map: no collector runs in it.
 (defn leaf-call! [(b (ptr Build)) (entry u64) (values (slice u32))] (-> void)
+  (leaf-value! b entry cop/T-VOID values)
+  (do))
+(defn leaf-value! [(b (ptr Build)) (entry u64) (result i64) (values (slice u32))] (-> u32)
   (let [heap (malloc-allocator)
         (mut args) (ArrayList::new [u32] heap)
         (mut flags) (ArrayList::new [u32] heap)
@@ -291,11 +295,13 @@
     (for [v values]
       (push! (mut args) v)
       (push! (mut flags) (: 0 u32)))
-    (cir/call! (.f b) (cir/none) (long! b (p/cast i64 entry)) (p/cast (ptr (ArrayList u32)) (mut args))
-               (p/cast (ptr (ArrayList u32)) (mut flags)) (p/cast (ptr (ArrayList u8)) (mut types)) false)
-    (free! (mut args))
-    (free! (mut flags))
-    (free! (mut types))))
+    (when (!= result cop/T-VOID) (push! (mut types) (cast u8 result)))
+    (let [v (cir/call! (.f b) (cir/none) (long! b (p/cast i64 entry)) (p/cast (ptr (ArrayList u32)) (mut args))
+                       (p/cast (ptr (ArrayList u32)) (mut flags)) (p/cast (ptr (ArrayList u8)) (mut types)) false)]
+      (free! (mut args))
+      (free! (mut flags))
+      (free! (mut types))
+      v)))
 
 ;;; The thread that runs the code, for something in it. Read each time: after a call it
 ;;; may be another.
