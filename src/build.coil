@@ -1,0 +1,545 @@
+;;; A Java method as it is being compiled: what is known of it and of the VM, the slots of
+;;; its locals and stack, the calls HotSpot has control in, and which locals are wanted
+;;; where. The instructions are in compile.coil, objects.coil and calls.coil.
+(module jvm.build)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.cir-maps" :as cir-maps)
+(import "native.cir-rounds" :as cir-rounds)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.loops" :as loops)
+(import "native-backend.jit.rounds" :as rounds)
+(import "jvm.a64" :as a64)
+(import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
+
+;;; What a method is to the compile: its code, the kinds of its arguments (a receiver is
+;;; the first), what it returns (bc/VOID for nothing) and how a narrow int it returns is
+;;; made one.
+(defstruct Method
+  [(code bc/Bytecode)
+   (arguments (ArrayList u8))
+   (result i64)
+   (narrow u8)              ; Z, B, C or S, or 0
+   (static bool)
+   (constructor bool)
+   (constants (ArrayList Constant))
+   (handlers (ArrayList Handler))])
+
+;;; An exception handler: the instructions it is for, and where it is.
+(defstruct Handler [(start i64) (end i64) (target i64)])
+
+;;; An entry of the constant pool that ldc loads: its kind, as JavaKind numbers them (-1
+;;; for one that is not known yet), and its bits; of a reference, its handle.
+(defstruct Constant [(index i64) (kind i64) (bits u64)])
+
+(defn constant-at [(m (ptr Method)) (index i64)] (-> Constant)
+  (let [(mut found) (Constant :index index :kind -2 :bits 0)]
+    (for [c (.constants m)] (when (= (.index c) index) (set! found c)))
+    (when (= (.kind found) -2) (panic "ldc of entry {}, which nobody looked up" index))
+    found))
+
+;;; A call HotSpot has control in: the call, which instruction the interpreter goes on at,
+;;; and from where in `slots` the kind of each local and place on the stack is. Of a call
+;;; of a Java method also which (its handle), and how (STATIC ...).
+(defstruct Poll [(call u32) (bci i64) (first i64) (locals i64) (stack i64) (kind i64) (callee i64) (how i64)])
+
+;;; What there is at the end of such a call's code: a poll, which faults at its last
+;;; instruction; a call of a stub, which returns to its end, or for a trap does not; or a
+;;; call of a Java method, with what HotSpot wants after it.
+(const POLL 0)
+(const TRAP 1)
+(const JAVA 2)
+
+(const STATIC 0)
+(const SPECIAL 1)
+(const VIRTUAL 2)
+(const INTERFACE 3)
+
+;;; Of a slot at a poll: its kind (bc/ILLEGAL for one not wanted, bc/HALF for the second
+;;; of a long or a double) and whether a value is shown for it.
+(defstruct Slot [(kind u8) (shown bool)])
+
+;;; What the compile knows of the VM, to put in the code.
+(defstruct Vm
+  [(polling-page i64) (pending i64)  ; where in the thread the polling page and a pending trap request are
+   (uncommon u64)                    ; the uncommon trap blob
+   ; Why traps are, as HotSpot encodes that.
+   (null-trap i64) (range-trap i64) (zero-trap i64) (cast-trap i64) (store-trap i64)
+   (thrown-trap i64)                 ; an exception thrown, or something else the interpreter does
+   (unresolved-trap i64)             ; what an instruction names is not known: the code is made again
+   (loop-trap i64)                   ; at a loop, for what a round of it would have; 0 to test nothing there
+   ; How objects are laid out.
+   (length-offset i64) (bases (ArrayList i64)) (scales (ArrayList i64)) (oop-shift i64) (oop-base i64)
+   (klass-offset i64) (klass-shift i64) (klass-base i64)     ; the shift is -1 if they are whole
+   (header i64)                                               ; what a new object's first word is
+   ; Of a class: where what it extends is.
+   (check-offset i64) (super-cache i64) (supers i64) (supers-length i64) (supers-data i64) (element-klass i64)
+   ; Where in the thread its own piece of the heap has room, and ends.
+   (room i64) (room-end i64)
+   ; What the collector is told of references stored.
+   (regions bool) (cards i64) (card-shift i64) (region-shift i64) (young i64)
+   (marking i64) (marked-index i64) (marked-buffer i64) (dirty-index i64) (dirty-buffer i64)
+   (note-old u64) (note-card u64)
+   ; What a call of the VM goes through (stubs.coil), and what it calls.
+   (vm-call u64) (new-instance u64) (new-array u64) (new-arrays u64)
+   (no-klass i64)                    ; an inline cache's class before it has one
+   (post-exceptions i64)])           ; where in the thread it says a debugger wants to see them
+
+;;; A block to write: an edge from `from` to `to` (go!), or if `from` is -2 the outer head
+;;; of the loop at `to`.
+(defstruct Unwritten [(block u32) (from i64) (to i64)])
+
+(defstruct Build
+  [(f (ptr cir/Func))
+   (maps (ptr cir-maps/Maps))
+   (tests (ptr cir-rounds/Rounds)) ; the loops left at their heads if a round would go wrong
+   (method (ptr Method))
+   (vm Vm)
+   (asker (ptr ask/Asker))
+   (maker (ptr code/Maker))
+   (data-names (ptr (ArrayList u32))) ; the maker's symbols for the words of the data section
+   (leave u32)                     ; and for where an exception leaves the method
+   (objects (ArrayList i64))       ; the references in those words, by their handles
+   (receiver u32)                  ; the receiver, which is not null; none if there is none
+   (final-written bool)            ; whether a final field was stored
+   (leaders (ArrayList bool))
+   (blocks (ArrayList u32))        ; by bci, the block that begins there; none if not yet reached
+   (entered (ArrayList u8))        ; by bci, the kinds of the slots as the block is entered
+   (depths (ArrayList i64))        ; by bci, the depth of the stack then; -1 if not reached
+   (live (ArrayList u64))          ; by bci, the locals wanted as the block is entered
+   (block-at (ArrayList i64))      ; by bci, the number of the block it is in, from 0 at 0
+   (loops loops/Loops)             ; of those blocks
+   (rounds (ArrayList rounds/Rounds)) ; by block, the heads of a loop that has a budget, once made
+   (unwritten (ArrayList Unwritten))  ; blocks made, to be written once the one being written ends
+   (vars (ArrayList u32))          ; by slot and kind
+   (kinds bc/Kinds)
+   (work (ArrayList i64))          ; blocks to be compiled
+   (polls (ArrayList Poll))
+   (slots (ArrayList Slot))
+   (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
+   (reason String)])
+
+(defn code-of [(b (ptr Build))] (-> (ptr bc/Bytecode)) (field (.method b) code))
+
+(defn locals [(b (ptr Build))] (-> i64) (.locals (code-of b)))
+
+(defn width [(b (ptr Build))] (-> i64) (+ (.locals (code-of b)) (.stack (code-of b))))
+
+(defn words [(b (ptr Build))] (-> i64) (/ (+ (locals b) 63) 64))
+
+(defn declined? [(b (ptr Build))] (-> bool) (> (len (.reason b)) 0))
+
+(defn decline! [(b (ptr Build)) (why String)] (-> void) (when (not (declined? b)) (set! (.reason b) why)))
+
+;;; ---- types --------------------------------------------------------------------------------
+
+(defn type-of [(kind i64)] (-> i64)
+  (cond (= kind bc/INT) cop/T-I32
+        (= kind bc/LONG) cop/T-I64
+        (= kind bc/FLOAT) cop/T-F32
+        (= kind bc/DOUBLE) cop/T-F64
+        (= kind bc/OBJECT) cop/T-I64
+        :else (panic "no value of kind {} is compiled yet" kind)))
+
+(defn value-kind? [(k i64)] (-> bool) (and (>= k bc/INT) (<= k bc/OBJECT)))
+
+;;; What the maps call a reference: a word the collector may change while a mapped call runs.
+(const REFERENCE (: 1 u32))
+
+;;; `v`, a reference HotSpot may move while a call runs, as the maps follow it.
+(defn tracked! [(b (ptr Build)) (v u32)] (-> u32)
+  (cir-maps/track! (.maps b) v REFERENCE)
+  v)
+
+;;; ---- slots --------------------------------------------------------------------------------
+
+(defn var-of [(b (ptr Build)) (slot i64) (kind i64)] (-> u32)
+  (let [i (+ (* slot 5) (bc/which kind))]
+    (when (= (get (.vars b) i) (cir/none)) (set! (field b vars) i (cir/new-var! (.f b) (type-of kind))))
+    (get (.vars b) i)))
+
+(defn kind-at [(b (ptr Build)) (slot i64)] (-> i64) (cast i64 (get (.slots (.kinds b)) slot)))
+
+(defn set-kind! [(b (ptr Build)) (slot i64) (kind i64)] (-> void) (set! (field (field b kinds) slots) slot (cast u8 kind)))
+
+(defn depth [(b (ptr Build))] (-> i64) (.depth (.kinds b)))
+
+(defn top [(b (ptr Build))] (-> i64) (+ (locals b) (depth b)))
+
+(defn give! [(b (ptr Build)) (kind i64) (v u32)] (-> void)
+  (let [s (top b)]
+    (when (> (+ (depth b) (bc/slots kind)) (.stack (code-of b))) (panic "the stack is deeper than the method says it gets"))
+    (cir/def-var! (.f b) (var-of b s kind) v)
+    (set-kind! b s kind)
+    (when (bc/wide? kind) (set-kind! b (+ s 1) bc/HALF))
+    (set! (.depth (field b kinds)) (+ (depth b) (bc/slots kind)))))
+
+(defn take! [(b (ptr Build)) (kind i64)] (-> u32)
+  (set! (.depth (field b kinds)) (- (depth b) (bc/slots kind)))
+  (when (< (depth b) 0) (panic "the stack is emptier than the bytecode says"))
+  (let [s (top b)]
+    (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
+    (cir/use-var! (.f b) (var-of b s kind))))
+
+(defn load [(b (ptr Build)) (i i64) (kind i64)] (-> u32)
+  (when (!= (kind-at b i) kind) (panic "local {} has kind {} where one of kind {} is used" i (kind-at b i) kind))
+  (cir/use-var! (.f b) (var-of b i kind)))
+
+(defn store! [(b (ptr Build)) (i i64) (kind i64) (v u32)] (-> void)
+  (cir/def-var! (.f b) (var-of b i kind) v)
+  (when (and (> i 0) (bc/wide? (kind-at b (- i 1)))) (set-kind! b (- i 1) bc/ILLEGAL))
+  (set-kind! b i kind)
+  (when (bc/wide? kind) (set-kind! b (+ i 1) bc/HALF)))
+
+;;; The top `n` slots taken off and put back in the order `order` says, each by its
+;;; place among them from the deepest: what dup, dup_x1, ..., swap, pop and pop2 do.
+(defn shuffle! [(b (ptr Build)) (n i64) (order (slice i64))] (-> void)
+  (let [base (- (top b) n)
+        (mut kinds) (ArrayList::new [i64] (malloc-allocator))
+        (mut values) (ArrayList::new [u32] (malloc-allocator))]
+    (when (< (depth b) n) (panic "the stack is emptier than the bytecode says"))
+    (for [i (range 0 n)]
+      (let [k (kind-at b (+ base i))]
+        (push! (mut kinds) k)
+        (push! (mut values) (if (value-kind? k) (cir/use-var! (.f b) (var-of b (+ base i) k)) (cir/none)))))
+    (set! (.depth (field b kinds)) (- (depth b) n))
+    (for [j (range 0 (len order))]
+      (let [i (get order j) k (get kinds i) s (top b)]
+        (when (value-kind? k) (cir/def-var! (.f b) (var-of b s k) (get values i)))
+        (set-kind! b s k)
+        (set! (.depth (field b kinds)) (+ (depth b) 1))))
+    (free! (mut kinds))
+    (free! (mut values))))
+
+;;; What is `n` places below the top of the stack, which is of `kind`, left there.
+(defn peek [(b (ptr Build)) (n i64) (kind i64)] (-> u32)
+  (let [(mut s) (top b) (mut k) 0]
+    (while (<= k n)
+      (set! s (- s 1))
+      (when (= (kind-at b s) bc/HALF) (set! s (- s 1)))
+      (set! k (+ k 1)))
+    (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
+    (cir/use-var! (.f b) (var-of b s kind))))
+
+;;; ---- values -------------------------------------------------------------------------------
+
+(defn int! [(b (ptr Build)) (x i64)] (-> u32) (cir/const! (.f b) cop/T-I32 (p/cast u64 x) 0))
+
+(defn long! [(b (ptr Build)) (x i64)] (-> u32) (cir/const! (.f b) cop/T-I64 (p/cast u64 x) 0))
+
+(defn float-bits! [(b (ptr Build)) (bits u64)] (-> u32) (cir/const! (.f b) cop/T-F32 bits 0))
+
+(defn double-bits! [(b (ptr Build)) (bits u64)] (-> u32) (cir/const! (.f b) cop/T-F64 bits 0))
+
+(defn float! [(b (ptr Build)) (x f64)] (-> u32)
+  (let [(mut v) (cast f32 x)] (float-bits! b (cast u64 (p/load (p/cast (ptr u32) (p/cast (ptr u8) (mut v))))))))
+
+(defn double! [(b (ptr Build)) (x f64)] (-> u32)
+  (let [(mut v) x] (double-bits! b (p/load (p/cast (ptr u64) (p/cast (ptr u8) (mut v)))))))
+
+(defn op2! [(b (ptr Build)) (op i64) (kind i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) op (type-of kind) x y 0 0))
+
+(defn op1! [(b (ptr Build)) (op i64) (ty i64) (x u32) (imm i64)] (-> u32) (cir/op1! (.f b) op ty x imm 0))
+
+(defn icmp! [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-ICMP cop/T-I64 x y how 0))
+
+(defn fcmp! [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-FCMP cop/T-I64 x y how 0))
+
+;;; A comparison's 0 or 1 as an int.
+(defn as-int! [(b (ptr Build)) (c u32)] (-> u32) (op1! b cop/OP-TRUNC cop/T-I32 c 0))
+
+;;; A value as a word, as CIR passes them; of an int only the low half is looked at.
+(defn word! [(b (ptr Build)) (kind i64) (v u32)] (-> u32)
+  (if (= kind bc/INT) (op1! b cop/OP-ZEXT cop/T-I64 v 32) v))
+
+;;; Goes on in a new block if `c`, and in the one given back if not, which is `cold` if that
+;;; is seldom.
+(defn fork! [(b (ptr Build)) (c u32) (cold bool)] (-> u32)
+  (let [f (.f b)
+        yes (cir/new-block! f)
+        no (cir/new-block! f)]
+    (when cold (cir/mark-cold! f no))
+    (cir/condbr! f c yes no)
+    (cir/set-block! f yes)
+    no))
+
+;;; The thread that runs the code, for something in it. Read each time: after a call it
+;;; may be another.
+(defn thread! [(b (ptr Build))] (-> u32) (cir/op0! (.f b) cop/OP-HELD cop/T-I64 (cast i64 a64/THREAD) 0))
+
+;;; The reference that HotSpot knows by `handle`, from the word of the data section it is
+;;; kept in, where a collector changes it.
+(defn object! [(b (ptr Build)) (handle i64)] (-> u32)
+  (let [(mut k) 0]
+    (while (and (< k (len (.objects b))) (!= (get (.objects b) k) handle)) (set! k (+ k 1)))
+    (when (= k (len (.objects b))) (push! (field b objects) handle))
+    (while (<= (len (.data-names b)) k) (push! (.data-names b) (code/name! (.maker b) "a word of the data section" 0)))
+    (tracked! b (cir/load-mem! (.f b) cop/T-I64 (cir/sym! (.f b) (get (.data-names b) k) 0) 0 8 false))))
+
+;;; ---- memory -------------------------------------------------------------------------------
+
+;;; What the compile may be told of Java's heap: no length of an array nor class of an object
+;;; is written once it is read, and the elements of arrays of different kinds, and different
+;;; fields, are never the same bytes. (A collector moves an object only at a call that maps
+;;; it, after which the code reads it where it is then: a load of other bytes.)
+(const HEAP (: 1 u32))
+(const LENGTHS (: 1 u32))
+(defn elements [(e i64)] (-> u32) (cast u32 (+ 2 e)))
+(const KLASSES (: 20 u32))
+(defn field-group [(handle i64)] (-> u32) (cast u32 (+ 32 handle)))
+(const READS (: 1 u32))
+
+(const WRITES (: 2 u32))
+
+(const KEPT (: 4 u32))
+
+(const THERE (: 8 u32))         ; an array that is not null has a length, whatever was tested
+
+(defn certified! [(b (ptr Build)) (v u32) (group u32) (bytes i64) (grants u32)] (-> u32)
+  (cir/access! (.f b) v HEAP group (: 0 u32) (cast u32 bytes) grants)
+  v)
+
+(defn not-null! [(b (ptr Build)) (at i64) (a u32)] (-> void)
+  (when (!= (cir/resolve (.f b) a) (.receiver b))
+    (check! b at (icmp! b cir/P-NE a (long! b 0)) (.null-trap (.vm b)))))
+
+;;; ---- calls HotSpot has control in ---------------------------------------------------------
+
+(defn wanted? [(b (ptr Build)) (bci i64) (i i64)] (-> bool)
+  (bit-set? (slice (.live b)) (+ (* 64 (* bci (words b))) i)))
+
+;;; Such a call: with what the interpreter needs to go on at `bci`, the locals `live` has
+;;; (by bits) and the whole stack, shown. `values` go in `registers`. The code writes
+;;; `clobbers`; with `sees`, HotSpot has the registers as they were while it runs.
+(defstruct Stop [(bci i64) (kind i64) (clobbers u64) (sees bool) (callee i64) (how i64) (result i64) (register u32)])
+
+(defn stop! [(b (ptr Build)) (s Stop) (live (slice u64)) (code (slice u8)) (values (slice u32)) (registers (slice u32))] (-> u32)
+  (let [f (.f b)
+        heap (malloc-allocator)
+        bci (.bci s)
+        (mut args) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        first (len (.slots b))]
+    (for [i (range 0 (len values))]
+      (push! (mut args) (get values i))
+      (push! (mut flags) (get registers i)))
+    (for [i (range 0 (top b))]
+      (let [k (kind-at b i)
+            want (or (>= i (locals b)) (bit-set? live i))
+            ; The second half of a long is wanted with the first.
+            whole (and (= k bc/HALF) (> i 0) (or (>= i (locals b)) (bit-set? live (- i 1))))]
+        (cond
+          (and want (< i (locals b)) (not (value-kind? k)) (!= k bc/HALF))
+            (panic "local {} is wanted at {} but nothing is in it" i bci)
+          (and want (value-kind? k))
+            (do (push! (mut args) (cir/use-var! f (var-of b i k)))
+                (push! (mut flags) (cast u32 cir/AF-SHOWN))
+                (push! (field b slots) (Slot :kind (cast u8 k) :shown true)))
+          (or whole (and want (= k bc/HALF))) (push! (field b slots) (Slot :kind (cast u8 bc/HALF) :shown false))
+          :else (push! (field b slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false)))))
+    ; The frame object HotSpot keeps a pc in, so it stays in the frame.
+    (push! (mut args) (.rescue b))
+    (push! (mut flags) (cast u32 cir/AF-SHOWN))
+    (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (.register s) (.clobbers s) code (.result s))]
+      (when (.sees s) (cir/shim-sees! f call))
+      (cir-maps/site! (.maps b) call)
+      (push! (field b polls) (Poll :call call :bci bci :first first :locals (locals b) :stack (depth b) :kind (.kind s)
+                                   :callee (.callee s) :how (.how s)))
+      (free! (mut args))
+      (free! (mut flags))
+      call)))
+
+(const NOTHING (: 255 u32))       ; the register of a call that gives nothing back
+
+;;; Before a branch back to `bci`: a poll, which shows what is wanted there. HotSpot
+;;; saves every register when it stops a thread at one.
+(defn poll! [(b (ptr Build)) (bci i64)] (-> void)
+  (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
+        (mut live) (ArrayList::new [u64] (malloc-allocator))]
+    (for [i (range 0 (words b))] (push! (mut live) (get (.live b) (+ (* bci (words b)) i))))
+    (a64/load! (mut code) (: 8 u32) a64/THREAD (.polling-page (.vm b)))
+    (a64/load-w! (mut code) a64/ZR (: 8 u32) 0)
+    (stop! b (Stop :bci bci :kind POLL :clobbers (<< (: 1 u64) 8) :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+           (slice live) (slice code) [] [])
+    (free! (mut code))
+    (free! (mut live))))
+
+;;; Every register a call that keeps none may write: x0 to x18, the link register, and the
+;;; floating ones. (The frame register, and x27 and x28, which HotSpot keeps, it does not.)
+(defn all-written [] (-> u64)
+  (| (: 0x7FFFF u64) (| (<< (: 1 u64) 30) (: 0xFFFFFFFF00000000 u64))))
+
+;;; Unless `ok`, back to the interpreter at `at`, the instruction there not done yet, for
+;;; `why` (a trap request as HotSpot encodes them): it does what compiled code does not.
+(defn check! [(b (ptr Build)) (at i64) (ok u32) (why i64)] (-> void)
+  (let [f (.f b)
+        on (cir/new-block! f)
+        off (cir/new-block! f)]
+    (cir/mark-cold! f off)
+    (cir/condbr! f ok on off)
+    (cir/set-block! f off)
+    (trap! b at why)
+    (cir/set-block! f on)))
+
+(defn trap! [(b (ptr Build)) (at i64) (why i64)] (-> void)
+  (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
+        (mut live) (live-at b at)
+        vm (.vm b)]
+    (a64/parts! (mut code) (: 8 u32) (& (p/cast u64 why) (: 0xffffffff u64)) 2)
+    (a64/store-w! (mut code) (: 8 u32) a64/THREAD (.pending vm))
+    (a64/address! (mut code) (: 8 u32) (.uncommon vm))
+    (a64/blr! (mut code) (: 8 u32))
+    (stop! b (Stop :bci at :kind TRAP :clobbers (all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+           (slice live) (slice code) [] [])
+    (cir/unreachable! (.f b))
+    (free! (mut code))
+    (free! (mut live))))
+
+;;; A call of `entry` in the VM, a function that takes the thread and `values` and leaves an
+;;; object in it, for the instruction at `at`: the object. Should the code be left while it
+;;; runs, or an exception come out of it, the interpreter does the instruction, from its
+;;; beginning; so nothing of it may have been done before.
+(defn vm-call! [(b (ptr Build)) (at i64) (entry u64) (values (slice u32))] (-> u32)
+  (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
+        (mut live) (live-at b at)
+        registers [(: 1 u32) 2 3 4]]
+    (a64/address! (mut code) (: 8 u32) (.vm-call (.vm b)))
+    (a64/address! (mut code) (: 9 u32) entry)
+    (a64/blr! (mut code) (: 8 u32))
+    (let [v (stop! b (Stop :bci at :kind TRAP :clobbers (all-written) :sees false :callee 0 :how 0 :result cop/T-I64 :register (: 0 u32))
+                   (slice live) (slice code) values registers)]
+      (free! (mut code))
+      (free! (mut live))
+      (tracked! b v))))
+
+;;; The locals wanted before the instruction at `at`: from those wanted after its block,
+;;; back to it.
+(defn live-at [(b (ptr Build)) (at i64)] (-> (ArrayList u64))
+  (let [c (code-of b)
+        n (len (.bytes c))
+        (mut start) at
+        (mut set) (ArrayList::new [u64] (malloc-allocator))
+        (mut ats) (ArrayList::new [i64] (malloc-allocator))]
+    (while (not (get (.leaders b) start)) (set! start (- start 1)))
+    (let [(mut end) (+ at 1)]
+      (while (and (< end n) (not (get (.leaders b) end))) (set! end (+ end 1)))
+      (for [_ (range 0 (words b))] (push! (mut set) (: 0 u64)))
+      (let [(mut i) start]
+        (while (< i end) (do (push! (mut ats) i) (set! i (bc/next-at c i)))))
+      (live-out! b (mut set) (get ats (- (len ats) 1)) end)
+      (let [(mut j) (- (len ats) 1)]
+        (while (>= j 0)
+          (when (>= (get ats j) at) (before! b (mut set) (get ats j)))
+          (set! j (- j 1)))))
+    (free! (mut ats))
+    set))
+
+;;; ---- which locals are wanted where --------------------------------------------------------
+
+(defn local-kind [(op i64) (first i64)] (-> i64)
+  (let [i (- op first)] (cond (= i 0) bc/INT (= i 1) bc/LONG (= i 2) bc/FLOAT (= i 3) bc/DOUBLE :else bc/OBJECT)))
+
+;;; What the instruction at `at` does to local slots: the first it reads or writes, how
+;;; many (2 for a long or a double), and whether it writes them (iinc reads first).
+(defstruct Touch [(slot i64) (count i64) (writes bool) (reads bool)])
+
+(defn touch [(c (ptr bc/Bytecode)) (at i64)] (-> Touch)
+  (let [op (bc/u1 c at)
+        wide-op (if (= op bc/WIDE) (bc/u1 c (+ at 1)) op)
+        index (if (= op bc/WIDE) (bc/u2 c (+ at 2)) (bc/u1 c (+ at 1)))]
+    (cond
+      (and (>= wide-op bc/ILOAD) (<= wide-op bc/ALOAD))
+        (Touch :slot index :count (bc/slots (local-kind wide-op bc/ILOAD)) :writes false :reads true)
+      (and (>= op bc/ILOAD-0) (<= op bc/ALOAD-3))
+        (Touch :slot (% (- op bc/ILOAD-0) 4) :count (bc/slots (local-kind (+ bc/ILOAD (/ (- op bc/ILOAD-0) 4)) bc/ILOAD)) :writes false :reads true)
+      (and (>= wide-op bc/ISTORE) (<= wide-op bc/ASTORE))
+        (Touch :slot index :count (bc/slots (local-kind wide-op bc/ISTORE)) :writes true :reads false)
+      (and (>= op bc/ISTORE-0) (<= op bc/ASTORE-3))
+        (Touch :slot (% (- op bc/ISTORE-0) 4) :count (bc/slots (local-kind (+ bc/ISTORE (/ (- op bc/ISTORE-0) 4)) bc/ISTORE)) :writes true :reads false)
+      (= wide-op bc/IINC) (Touch :slot index :count 1 :writes false :reads true)
+      (= wide-op bc/RET) (Touch :slot index :count 1 :writes false :reads true)
+      :else (Touch :slot 0 :count 0 :writes false :reads false))))
+
+(defn bit-of [(i i64)] (-> u64) (<< (: 1 u64) (cast u64 (% i 64))))
+
+(defn bit-set? [(set (slice u64)) (i i64)] (-> bool) (!= (& (get set (/ i 64)) (bit-of i)) (: 0 u64)))
+
+;;; The locals wanted as each block is entered, until nothing changes.
+(defn liveness! [(b (ptr Build))] (-> void)
+  (let [c (code-of b)
+        n (len (.bytes c))
+        w (words b)
+        heap (malloc-allocator)
+        (mut starts) (ArrayList::new [i64] heap)
+        (mut targets) (ArrayList::new [i64] heap)
+        (mut set) (ArrayList::new [u64] heap)
+        (mut changed) true]
+    (for [at (range 0 n)] (when (get (.leaders b) at) (push! (mut starts) at)))
+    (for [_ (range 0 w)] (push! (mut set) (: 0 u64)))
+    (while changed
+      (set! changed false)
+      ; Backwards, block by block, each from the blocks after it.
+      (let [(mut k) (- (len starts) 1)]
+        (while (>= k 0)
+          (let [start (get starts k)
+                end (if (< (+ k 1) (len starts)) (get starts (+ k 1)) n)
+                (mut ats) (ArrayList::new [i64] heap)
+                (mut at) start]
+            (for [i (range 0 w)] (set! (mut set) i (: 0 u64)))
+            (while (< at end) (do (push! (mut ats) at) (set! at (bc/next-at c at))))
+            ; What follows the last instruction.
+            (live-out! b (mut set) (get ats (- (len ats) 1)) end)
+            (let [(mut j) (- (len ats) 1)]
+              (while (>= j 0)
+                (before! b (mut set) (get ats j))
+                (set! j (- j 1))))
+            (for [i (range 0 w)]
+              (let [old (get (.live b) (+ (* start w) i))]
+                (when (!= old (get set i)) (set! changed true) (set! (field b live) (+ (* start w) i) (get set i)))))
+            (free! (mut ats)))
+          (set! k (- k 1)))))
+    (free! (mut starts))
+    (free! (mut targets))
+    (free! (mut set))))
+
+;;; Into `set`, what is wanted after `last`, the last instruction of a block that ends
+;;; before `end`.
+(defn live-out! [(b (ptr Build)) (set (mut (ArrayList u64))) (last i64) (end i64)] (-> void)
+  (let [(mut next) (ArrayList::new [i64] (malloc-allocator))]
+    (successors! (code-of b) last end (mut next))
+    (for [i (range 0 (len next))] (merge! b (mut set) (get next i)))
+    (free! (mut next))))
+
+;;; Into `out`, where a block goes on to whose last instruction is `last`, and which ends
+;;; before `end`.
+(defn successors! [(c (ptr bc/Bytecode)) (last i64) (end i64) (out (mut (ArrayList i64)))] (-> void)
+  (let [op (bc/u1 c last)
+        (mut targets) (ArrayList::new [i64] (malloc-allocator))]
+    (when (and (not (bc/ends? op)) (< end (len (.bytes c)))) (push! (mut out) end))
+    (when (bc/branch? op) (push! (mut out) (bc/target c last)))
+    (when (or (= op bc/TABLESWITCH) (= op bc/LOOKUPSWITCH))
+      (bc/switch-targets c last (mut targets))
+      (push! (mut out) (get targets 0))
+      (for [j (range 0 (/ (- (len targets) 1) 2))] (push! (mut out) (get targets (+ 2 (* 2 j))))))
+    (free! (mut targets))))
+
+;;; `set`, what is wanted after the instruction at `at`, made what is wanted before it. An
+;;; exception may come out of any, and then a handler wants what it wants.
+(defn before! [(b (ptr Build)) (set (mut (ArrayList u64))) (at i64)] (-> void)
+  (touch! (mut set) (touch (code-of b) at))
+  (for [h (.handlers (.method b))]
+    (when (and (>= at (.start h)) (< at (.end h))) (merge! b (mut set) (.target h)))))
+
+;;; What is wanted before an instruction that touches locals as `t` says, from what is after.
+(defn touch! [(set (mut (ArrayList u64))) (t Touch)] (-> void)
+  (for [s (range (.slot t) (+ (.slot t) (.count t)))]
+    (when (.writes t) (set! (mut set) (/ s 64) (& (get set (/ s 64)) (^ (bit-of s) (: 0xffffffffffffffff u64)))))
+    (when (.reads t) (set! (mut set) (/ s 64) (| (get set (/ s 64)) (bit-of s))))))
+
+(defn merge! [(b (ptr Build)) (set (mut (ArrayList u64))) (bci i64)] (-> void)
+  (for [i (range 0 (words b))]
+    (set! (mut set) i (| (get set i) (get (.live b) (+ (* bci (words b)) i))))))

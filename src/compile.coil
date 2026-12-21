@@ -12,294 +12,21 @@
 (import "coil.primitive" :as p)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "native.asm" :as asm)
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native.cir-maps" :as cir-maps)
 (import "native.cir-rounds" :as cir-rounds)
+(import "native-backend.jit.code" :as code)
 (import "native-backend.jit.loops" :as loops)
 (import "native-backend.jit.rounds" :as rounds)
+(import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
+(import "jvm.calls" :as calls)
+(import "jvm.objects" :as objects)
+(import "jvm.build" :use [Build Method Vm Slot Poll Unwritten NOTHING constant-at code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
 
-;;; What a method is to the compile: its code, the kinds of its arguments, what it
-;;; returns (bc/VOID for nothing) and how a narrow int it returns is made one.
-(defstruct Method
-  [(code bc/Bytecode)
-   (arguments (ArrayList u8))
-   (result i64)
-   (narrow u8)              ; Z, B, C or S, or 0
-   (static bool)
-   (constants (ArrayList Constant))])
-
-;;; An entry of the constant pool that ldc loads: its kind, as JavaKind numbers them (-1
-;;; for what is not a number), and its bits.
-(defstruct Constant [(index i64) (kind i64) (bits u64)])
-
-(defn constant-at [(m (ptr Method)) (index i64)] (-> Constant)
-  (let [(mut found) (Constant :index index :kind -2 :bits 0)]
-    (for [c (.constants m)] (when (= (.index c) index) (set! found c)))
-    (when (= (.kind found) -2) (panic "ldc of entry {}, which nobody looked up" index))
-    found))
-
-;;; A poll: the call, which instruction the interpreter goes on at, and from where in
-;;; `slots` the kind of each local and place on the stack is.
-(defstruct Poll [(call u32) (bci i64) (first i64) (locals i64) (stack i64) (kind i64)])
-
-;;; Of a slot at a poll: its kind (bc/ILLEGAL for one not wanted, bc/HALF for the second
-;;; of a long or a double) and whether a value is shown for it.
-(defstruct Slot [(kind u8) (shown bool)])
-
-;;; What the compile knows of the VM, to put in the code: where in the thread the polling
-;;; page and a pending trap request are; the uncommon trap blob; why traps are, as
-;;; HotSpot encodes that; how arrays and compressed references are laid out.
-(defstruct Vm
-  [(polling-page i64) (pending i64) (uncommon u64)
-   (null-trap i64) (range-trap i64) (zero-trap i64) (unhandled-trap i64)
-   (loop-trap i64)                 ; at a loop, for what a round of it would have; 0 to test nothing there
-   (length-offset i64) (bases (ArrayList i64)) (scales (ArrayList i64)) (oop-shift i64) (oop-base i64)])
-
-;;; A block to write: an edge from `from` to `to` (go!), or if `from` is -2 the outer head
-;;; of the loop at `to`.
-(defstruct Unwritten [(block u32) (from i64) (to i64)])
-
-(defstruct Build
-  [(f (ptr cir/Func))
-   (maps (ptr cir-maps/Maps))
-   (tests (ptr cir-rounds/Rounds)) ; the loops left at their heads if a round would go wrong
-   (method (ptr Method))
-   (vm Vm)
-   (leaders (ArrayList bool))
-   (blocks (ArrayList u32))        ; by bci, the block that begins there; none if not yet reached
-   (entered (ArrayList u8))        ; by bci, the kinds of the slots as the block is entered
-   (depths (ArrayList i64))        ; by bci, the depth of the stack then; -1 if not reached
-   (live (ArrayList u64))          ; by bci, the locals wanted as the block is entered
-   (block-at (ArrayList i64))      ; by bci, the number of the block it is in, from 0 at 0
-   (loops loops/Loops)             ; of those blocks
-   (rounds (ArrayList rounds/Rounds)) ; by block, the heads of a loop that has a budget, once made
-   (unwritten (ArrayList Unwritten))  ; blocks made, to be written once the one being written ends
-   (vars (ArrayList u32))          ; by slot and kind
-   (kinds bc/Kinds)
-   (work (ArrayList i64))          ; blocks to be compiled
-   (polls (ArrayList Poll))
-   (slots (ArrayList Slot))
-   (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
-   (reason String)])
-
-(defn code-of [(b (ptr Build))] (-> (ptr bc/Bytecode)) (field (.method b) code))
-(defn locals [(b (ptr Build))] (-> i64) (.locals (code-of b)))
-(defn width [(b (ptr Build))] (-> i64) (+ (.locals (code-of b)) (.stack (code-of b))))
-(defn words [(b (ptr Build))] (-> i64) (/ (+ (locals b) 63) 64))
-(defn declined? [(b (ptr Build))] (-> bool) (> (len (.reason b)) 0))
-(defn decline! [(b (ptr Build)) (why String)] (-> void) (when (not (declined? b)) (set! (.reason b) why)))
-
-;;; ---- types ---------------------------------------------------------------------------
-
-(defn type-of [(kind i64)] (-> i64)
-  (cond (= kind bc/INT) cop/T-I32
-        (= kind bc/LONG) cop/T-I64
-        (= kind bc/FLOAT) cop/T-F32
-        (= kind bc/DOUBLE) cop/T-F64
-        (= kind bc/OBJECT) cop/T-I64
-        :else (panic "no value of kind {} is compiled yet" kind)))
-
-(defn value-kind? [(k i64)] (-> bool) (and (>= k bc/INT) (<= k bc/OBJECT)))
-
-;;; What the maps call a reference: a word the collector may change while a mapped call runs.
-(const REFERENCE (: 1 u32))
-
-;;; `v`, a reference HotSpot may move while a call runs, as the maps follow it.
-(defn tracked! [(b (ptr Build)) (v u32)] (-> u32)
-  (cir-maps/track! (.maps b) v REFERENCE)
-  v)
-
-;;; ---- slots ---------------------------------------------------------------------------
-
-(defn var-of [(b (ptr Build)) (slot i64) (kind i64)] (-> u32)
-  (let [i (+ (* slot 5) (bc/which kind))]
-    (when (= (get (.vars b) i) (cir/none)) (set! (field b vars) i (cir/new-var! (.f b) (type-of kind))))
-    (get (.vars b) i)))
-
-(defn kind-at [(b (ptr Build)) (slot i64)] (-> i64) (cast i64 (get (.slots (.kinds b)) slot)))
-(defn set-kind! [(b (ptr Build)) (slot i64) (kind i64)] (-> void) (set! (field (field b kinds) slots) slot (cast u8 kind)))
-(defn depth [(b (ptr Build))] (-> i64) (.depth (.kinds b)))
-(defn top [(b (ptr Build))] (-> i64) (+ (locals b) (depth b)))
-
-(defn push! [(b (ptr Build)) (kind i64) (v u32)] (-> void)
-  (let [s (top b)]
-    (when (> (+ (depth b) (bc/slots kind)) (.stack (code-of b))) (panic "the stack is deeper than the method says it gets"))
-    (cir/def-var! (.f b) (var-of b s kind) v)
-    (set-kind! b s kind)
-    (when (bc/wide? kind) (set-kind! b (+ s 1) bc/HALF))
-    (set! (.depth (field b kinds)) (+ (depth b) (bc/slots kind)))))
-
-(defn pop! [(b (ptr Build)) (kind i64)] (-> u32)
-  (set! (.depth (field b kinds)) (- (depth b) (bc/slots kind)))
-  (when (< (depth b) 0) (panic "the stack is emptier than the bytecode says"))
-  (let [s (top b)]
-    (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
-    (cir/use-var! (.f b) (var-of b s kind))))
-
-(defn load [(b (ptr Build)) (i i64) (kind i64)] (-> u32)
-  (when (!= (kind-at b i) kind) (panic "local {} has kind {} where one of kind {} is used" i (kind-at b i) kind))
-  (cir/use-var! (.f b) (var-of b i kind)))
-
-(defn store! [(b (ptr Build)) (i i64) (kind i64) (v u32)] (-> void)
-  (cir/def-var! (.f b) (var-of b i kind) v)
-  (when (and (> i 0) (bc/wide? (kind-at b (- i 1)))) (set-kind! b (- i 1) bc/ILLEGAL))
-  (set-kind! b i kind)
-  (when (bc/wide? kind) (set-kind! b (+ i 1) bc/HALF)))
-
-;;; The top `n` slots taken off and put back in the order `order` says, each by its
-;;; place among them from the deepest: what dup, dup_x1, ..., swap, pop and pop2 do.
-(defn shuffle! [(b (ptr Build)) (n i64) (order (slice i64))] (-> void)
-  (let [base (- (top b) n)
-        (mut kinds) (ArrayList::new [i64] (malloc-allocator))
-        (mut values) (ArrayList::new [u32] (malloc-allocator))]
-    (when (< (depth b) n) (panic "the stack is emptier than the bytecode says"))
-    (for [i (range 0 n)]
-      (let [k (kind-at b (+ base i))]
-        (push! (mut kinds) k)
-        (push! (mut values) (if (value-kind? k) (cir/use-var! (.f b) (var-of b (+ base i) k)) (cir/none)))))
-    (set! (.depth (field b kinds)) (- (depth b) n))
-    (for [j (range 0 (len order))]
-      (let [i (get order j) k (get kinds i) s (top b)]
-        (when (value-kind? k) (cir/def-var! (.f b) (var-of b s k) (get values i)))
-        (set-kind! b s k)
-        (set! (.depth (field b kinds)) (+ (depth b) 1))))
-    (free! (mut kinds))
-    (free! (mut values))))
-
-;;; What is `n` places below the top of the stack, which is of `kind`, left there.
-(defn peek [(b (ptr Build)) (n i64) (kind i64)] (-> u32)
-  (let [(mut s) (top b) (mut k) 0]
-    (while (<= k n)
-      (set! s (- s 1))
-      (when (= (kind-at b s) bc/HALF) (set! s (- s 1)))
-      (set! k (+ k 1)))
-    (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
-    (cir/use-var! (.f b) (var-of b s kind))))
-
-;;; ---- arrays ------------------------------------------------------------------------
-
-(defn not-null! [(b (ptr Build)) (at i64) (a u32)] (-> void)
-  (check! b at (icmp! b cir/P-NE a (long! b 0)) (.null-trap (.vm b))))
-
-;;; What the compile may be told of Java's heap: no length of an array is written once it
-;;; is read, and the elements of arrays of different kinds are never the same bytes. (A
-;;; collector moves an object only at a call that maps it, after which the code reads it
-;;; where it is then: a load of other bytes.)
-(const HEAP (: 1 u32))
-(const LENGTHS (: 1 u32))
-(defn elements [(e i64)] (-> u32) (cast u32 (+ 2 e)))
-(const READS (: 1 u32))
-(const WRITES (: 2 u32))
-(const KEPT (: 4 u32))
-(const THERE (: 8 u32))         ; an array that is not null has a length, whatever was tested
-
-(defn certified! [(b (ptr Build)) (v u32) (group u32) (bytes i64) (grants u32)] (-> u32)
-  (cir/access! (.f b) v HEAP group (: 0 u32) (cast u32 bytes) grants)
-  v)
-
-(defn length! [(b (ptr Build)) (a u32)] (-> u32)
-  (op1! b cop/OP-TRUNC cop/T-I32
-        (certified! b (cir/load-mem! (.f b) cop/T-I64 a (.length-offset (.vm b)) 4 true) LENGTHS 4 (| READS (| KEPT THERE))) 0))
-
-;;; Element `p` of an array of kind `e`, `bytes` of it, read.
-(defn element-load! [(b (ptr Build)) (ty i64) (p u32) (bytes i64) (signed bool) (e i64)] (-> u32)
-  (certified! b (cir/load-mem! (.f b) ty p 0 bytes signed) (elements e) bytes READS))
-
-;;; The element kind of an array opcode, as JavaKind numbers them.
-(defn element [(op i64) (first i64)] (-> i64)
-  (let [i (- op first)]
-    (cond (= i 0) bc/INT (= i 1) bc/LONG (= i 2) bc/FLOAT (= i 3) bc/DOUBLE (= i 4) bc/OBJECT (= i 5) 1 (= i 6) 3 :else 2)))
-
-;;; Where element `index` of `array` is, once the index is known to be in it. Checks the
-;;; array is there and the index in it, the operands still on the stack.
-(defn element-at! [(b (ptr Build)) (at i64) (array u32) (index u32) (e i64)] (-> u32)
-  (not-null! b at array)
-  ; In words, as loops count: a word that is no index is a negative int, which is a
-  ; number above any length.
-  (let [wide (op1! b cop/OP-SEXT cop/T-I64 index 32)]
-    (check! b at (icmp! b cir/P-ULT wide (op1! b cop/OP-SEXT cop/T-I64 (length! b array) 32)) (.range-trap (.vm b)))
-    (cir/op2! (.f b) cop/OP-PTRADD cop/T-I64 array wide (get (.scales (.vm b)) e) (get (.bases (.vm b)) e))))
-
-(defn array-load! [(b (ptr Build)) (at i64) (op i64)] (-> void)
-  (let [e (element op bc/IALOAD)
-        index (peek b 0 bc/INT)
-        array (peek b 1 bc/OBJECT)
-        f (.f b)
-        p (element-at! b at array index e)]
-    (pop! b bc/INT)
-    (pop! b bc/OBJECT)
-    (cond (= e bc/INT) (push! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p 4 true e) 0))
-          (= e bc/LONG) (push! b bc/LONG (element-load! b cop/T-I64 p 8 false e))
-          (= e bc/FLOAT) (push! b bc/FLOAT (element-load! b cop/T-F32 p 4 false e))
-          (= e bc/DOUBLE) (push! b bc/DOUBLE (element-load! b cop/T-F64 p 8 false e))
-          (= e bc/OBJECT) (push! b bc/OBJECT (reference! b p))
-          :else (push! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p (if (= e 1) 1 2) (!= e 3) e) 0)))))
-
-;;; The reference at `p`, as HotSpot keeps them in the heap: compressed, or not.
-(defn reference! [(b (ptr Build)) (p u32)] (-> u32)
-  (let [f (.f b)
-        shift (.oop-shift (.vm b))
-        base (.oop-base (.vm b))]
-    (tracked! b (if (< shift 0)
-                    (certified! b (cir/load-mem! f cop/T-I64 p 0 8 false) (elements bc/OBJECT) 8 READS)
-                    (let [narrow (certified! b (cir/load-mem! f cop/T-I64 p 0 4 false) (elements bc/OBJECT) 4 READS)
-                          wide (cir/op2! f cop/OP-SHL cop/T-I64 narrow (long! b shift) 0 0)]
-                      (if (= base 0)
-                          wide
-                          ; 0 is null, whatever the base.
-                          (cir/op3! f cop/OP-SELECT cop/T-I64 (icmp! b cir/P-NE narrow (long! b 0))
-                                    (cir/op2! f cop/OP-ADD cop/T-I64 wide (long! b base) 0 0) (long! b 0) 0 0)))))))
-
-(defn array-store! [(b (ptr Build)) (at i64) (op i64)] (-> void)
-  (let [e (element op bc/IASTORE)
-        kind (cond (= e bc/LONG) bc/LONG (= e bc/FLOAT) bc/FLOAT (= e bc/DOUBLE) bc/DOUBLE (= e bc/OBJECT) bc/OBJECT :else bc/INT)]
-    (if (= e bc/OBJECT)
-        (decline! b "storing references in arrays is not compiled yet")
-        (let [v (peek b 0 kind)
-              index (peek b 1 bc/INT)
-              array (peek b 2 bc/OBJECT)
-              f (.f b)
-              p (element-at! b at array index e)]
-          (pop! b kind)
-          (pop! b bc/INT)
-          (pop! b bc/OBJECT)
-          (cond (= kind bc/INT)
-                  (do (when (and (= e 1) (not (zero-or-one? b at)))
-                        (decline! b "bastore of what may be neither 0 nor 1, to what may be a boolean array"))
-                      (let [bytes (cond (= e bc/INT) 4 (= e 1) 1 :else 2)]
-                        (certified! b (cir/store-mem! f p (op1! b cop/OP-SEXT cop/T-I64 v 32) 0 bytes) (elements e) bytes WRITES)))
-                (= kind bc/LONG) (certified! b (cir/store-mem! f p v 0 8) (elements e) 8 WRITES)
-                (= kind bc/FLOAT) (certified! b (cir/store-mem! f p v 0 4) (elements e) 4 WRITES)
-                :else (certified! b (cir/store-mem! f p v 0 8) (elements e) 8 WRITES))
-          (do)))))
-
-;;; Whether the instruction before `at` pushed 0 or 1: bastore of that stores the same,
-;;; whether the array is of bytes or booleans, of which only the lowest bit is kept.
-(defn zero-or-one? [(b (ptr Build)) (at i64)] (-> bool)
-  (let [c (code-of b) (mut i) 0 (mut before) -1]
-    (while (< i at) (do (set! before i) (set! i (bc/next-at c i))))
-    (and (>= before 0) (not (get (.leaders b) at)) (or (= (bc/u1 c before) 3) (= (bc/u1 c before) 4)))))
-
-;;; ---- constants and operations --------------------------------------------------------
-
-(defn int! [(b (ptr Build)) (x i64)] (-> u32) (cir/const! (.f b) cop/T-I32 (p/cast u64 x) 0))
-(defn long! [(b (ptr Build)) (x i64)] (-> u32) (cir/const! (.f b) cop/T-I64 (p/cast u64 x) 0))
-(defn float-bits! [(b (ptr Build)) (bits u64)] (-> u32) (cir/const! (.f b) cop/T-F32 bits 0))
-(defn double-bits! [(b (ptr Build)) (bits u64)] (-> u32) (cir/const! (.f b) cop/T-F64 bits 0))
-(defn float! [(b (ptr Build)) (x f64)] (-> u32)
-  (let [(mut v) (cast f32 x)] (float-bits! b (cast u64 (p/load (p/cast (ptr u32) (p/cast (ptr u8) (mut v))))))))
-(defn double! [(b (ptr Build)) (x f64)] (-> u32)
-  (let [(mut v) x] (double-bits! b (p/load (p/cast (ptr u64) (p/cast (ptr u8) (mut v)))))))
-
-(defn op2! [(b (ptr Build)) (op i64) (kind i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) op (type-of kind) x y 0 0))
-(defn op1! [(b (ptr Build)) (op i64) (ty i64) (x u32) (imm i64)] (-> u32) (cir/op1! (.f b) op ty x imm 0))
-(defn icmp! [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-ICMP cop/T-I64 x y how 0))
-(defn fcmp! [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-FCMP cop/T-I64 x y how 0))
-
-;;; A comparison's 0 or 1 as an int.
-(defn as-int! [(b (ptr Build)) (c u32)] (-> u32) (op1! b cop/OP-TRUNC cop/T-I32 c 0))
+;;; ---- operations --------------------------------------------------------
 
 ;;; -1, 0 or 1, as `more` and `less` (each 0 or 1) say.
 (defn order! [(b (ptr Build)) (more u32) (less u32)] (-> u32)
@@ -319,8 +46,8 @@
                     (do (check! b at (icmp! b cir/P-NE (peek b 0 kind) (if (= kind bc/INT) (int! b 0) (long! b 0))) (.zero-trap (.vm b)))
                         true)
                     false)
-        y (pop! b kind)
-        x (pop! b kind)
+        y (take! b kind)
+        x (take! b kind)
         o (cond (= group 0) (if float cop/OP-FADD cop/OP-ADD)
                 (= group 1) (if float cop/OP-FSUB cop/OP-SUB)
                 (= group 2) (if float cop/OP-FMUL cop/OP-MUL)
@@ -331,8 +58,8 @@
     ; The one quotient that does not fit, of the least by -1, is the least, as Java has it,
     ; and its remainder 0.
     (if (< o 0)
-        (do (decline! b "frem and drem are not compiled yet") (push! b kind x))
-        (push! b kind (if (or (= o cop/OP-SDIV) (= o cop/OP-SREM)) (divide! b o kind x y) (op2! b o kind x y))))))
+        (do (decline! b "frem and drem are not compiled yet") (give! b kind x))
+        (give! b kind (if (or (= o cop/OP-SDIV) (= o cop/OP-SREM)) (divide! b o kind x y) (op2! b o kind x y))))))
 
 ;;; x / y or x % y, y not 0, with the least divided by -1 as Java says, whatever CIR says.
 (defn divide! [(b (ptr Build)) (o i64) (kind i64) (x u32) (y u32)] (-> u32)
@@ -356,54 +83,54 @@
   ; ishl lshl ishr lshr iushr lushr: the count is an int, of which only so many bits count.
   (let [kind (if (= (% (- op 120) 2) 0) bc/INT bc/LONG)
         o (cond (< op 122) cop/OP-SHL (< op 124) cop/OP-ASHR :else cop/OP-LSHR)
-        n (op1! b cop/OP-ZEXT cop/T-I64 (pop! b bc/INT) 32)
-        x (pop! b kind)]
-    (push! b kind (cir/op2! (.f b) o (type-of kind) x n 0 0))))
+        n (op1! b cop/OP-ZEXT cop/T-I64 (take! b bc/INT) 32)
+        x (take! b kind)]
+    (give! b kind (cir/op2! (.f b) o (type-of kind) x n 0 0))))
 
 (defn logic! [(b (ptr Build)) (op i64)] (-> void)
   ; iand land ior lor ixor lxor
   (let [kind (if (= (% (- op 126) 2) 0) bc/INT bc/LONG)
         o (cond (< op 128) cop/OP-AND (< op 130) cop/OP-OR :else cop/OP-XOR)
-        y (pop! b kind)
-        x (pop! b kind)]
-    (push! b kind (op2! b o kind x y))))
+        y (take! b kind)
+        x (take! b kind)]
+    (give! b kind (op2! b o kind x y))))
 
 (defn negate! [(b (ptr Build)) (op i64)] (-> void)
   (let [kind (arithmetic-kind op 116)
-        x (pop! b kind)]
-    (push! b kind (op1! b (if (or (= kind bc/FLOAT) (= kind bc/DOUBLE)) cop/OP-FNEG cop/OP-NEG) (type-of kind) x 0))))
+        x (take! b kind)]
+    (give! b kind (op1! b (if (or (= kind bc/FLOAT) (= kind bc/DOUBLE)) cop/OP-FNEG cop/OP-NEG) (type-of kind) x 0))))
 
 (defn convert! [(b (ptr Build)) (op i64)] (-> void)
   (do
     (cond
-      (= op 133) (push! b bc/LONG (op1! b cop/OP-SEXT cop/T-I64 (pop! b bc/INT) 32))
-      (= op 134) (push! b bc/FLOAT (op1! b cop/OP-SITOFP cop/T-F32 (op1! b cop/OP-SEXT cop/T-I64 (pop! b bc/INT) 32) 64))
-      (= op 135) (push! b bc/DOUBLE (op1! b cop/OP-SITOFP cop/T-F64 (op1! b cop/OP-SEXT cop/T-I64 (pop! b bc/INT) 32) 64))
-      (= op 136) (push! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (pop! b bc/LONG) 0))
-      (= op 137) (push! b bc/FLOAT (op1! b cop/OP-SITOFP cop/T-F32 (pop! b bc/LONG) 64))
-      (= op 138) (push! b bc/DOUBLE (op1! b cop/OP-SITOFP cop/T-F64 (pop! b bc/LONG) 64))
+      (= op 133) (give! b bc/LONG (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32))
+      (= op 134) (give! b bc/FLOAT (op1! b cop/OP-SITOFP cop/T-F32 (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32) 64))
+      (= op 135) (give! b bc/DOUBLE (op1! b cop/OP-SITOFP cop/T-F64 (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32) 64))
+      (= op 136) (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (take! b bc/LONG) 0))
+      (= op 137) (give! b bc/FLOAT (op1! b cop/OP-SITOFP cop/T-F32 (take! b bc/LONG) 64))
+      (= op 138) (give! b bc/DOUBLE (op1! b cop/OP-SITOFP cop/T-F64 (take! b bc/LONG) 64))
       ; To an integer, as Java has it: toward zero, saturating, NaN to 0.
-      (= op 139) (push! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (op1! b cop/OP-FPTOSI cop/T-I64 (pop! b bc/FLOAT) 32) 0))
-      (= op 140) (push! b bc/LONG (op1! b cop/OP-FPTOSI cop/T-I64 (pop! b bc/FLOAT) 64))
-      (= op 141) (push! b bc/DOUBLE (op1! b cop/OP-FPEXT cop/T-F64 (pop! b bc/FLOAT) 0))
-      (= op 142) (push! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (op1! b cop/OP-FPTOSI cop/T-I64 (pop! b bc/DOUBLE) 32) 0))
-      (= op 143) (push! b bc/LONG (op1! b cop/OP-FPTOSI cop/T-I64 (pop! b bc/DOUBLE) 64))
-      (= op 144) (push! b bc/FLOAT (op1! b cop/OP-FPTRUNC cop/T-F32 (pop! b bc/DOUBLE) 0))
-      (= op 145) (push! b bc/INT (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I8 (pop! b bc/INT) 0) 8))
-      (= op 146) (push! b bc/INT (op1! b cop/OP-ZEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 (pop! b bc/INT) 0) 16))
-      :else (push! b bc/INT (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 (pop! b bc/INT) 0) 16)))))
+      (= op 139) (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (op1! b cop/OP-FPTOSI cop/T-I64 (take! b bc/FLOAT) 32) 0))
+      (= op 140) (give! b bc/LONG (op1! b cop/OP-FPTOSI cop/T-I64 (take! b bc/FLOAT) 64))
+      (= op 141) (give! b bc/DOUBLE (op1! b cop/OP-FPEXT cop/T-F64 (take! b bc/FLOAT) 0))
+      (= op 142) (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (op1! b cop/OP-FPTOSI cop/T-I64 (take! b bc/DOUBLE) 32) 0))
+      (= op 143) (give! b bc/LONG (op1! b cop/OP-FPTOSI cop/T-I64 (take! b bc/DOUBLE) 64))
+      (= op 144) (give! b bc/FLOAT (op1! b cop/OP-FPTRUNC cop/T-F32 (take! b bc/DOUBLE) 0))
+      (= op 145) (give! b bc/INT (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I8 (take! b bc/INT) 0) 8))
+      (= op 146) (give! b bc/INT (op1! b cop/OP-ZEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 (take! b bc/INT) 0) 16))
+      :else (give! b bc/INT (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 (take! b bc/INT) 0) 16)))))
 
 (defn compare! [(b (ptr Build)) (op i64)] (-> void)
   (cond
-    (= op 148) (let [y (pop! b bc/LONG) x (pop! b bc/LONG)]
-                 (push! b bc/INT (order! b (icmp! b cir/P-SGT x y) (icmp! b cir/P-SLT x y))))
+    (= op 148) (let [y (take! b bc/LONG) x (take! b bc/LONG)]
+                 (give! b bc/INT (order! b (icmp! b cir/P-SGT x y) (icmp! b cir/P-SLT x y))))
     :else
       ; fcmpl, fcmpg, dcmpl, dcmpg: what is not a number is less, or greater.
       (let [kind (if (< op 151) bc/FLOAT bc/DOUBLE)
             greater (= (% (- op 149) 2) 1)
-            y (pop! b kind)
-            x (pop! b kind)]
-        (push! b bc/INT (order! b (fcmp! b (if greater cir/F-UGT cir/F-OGT) x y)
+            y (take! b kind)
+            x (take! b kind)]
+        (give! b bc/INT (order! b (fcmp! b (if greater cir/F-UGT cir/F-OGT) x y)
                                   (fcmp! b (if greater cir/F-OLT cir/F-ULT) x y))))))
 
 ;;; ---- blocks --------------------------------------------------------------------------
@@ -419,122 +146,6 @@
     (push! (field b work) bci))
   (when (!= (get (.depths b) bci) (depth b)) (panic "the stack is {} deep at {} one way and {} another" (depth b) bci (get (.depths b) bci)))
   (get (.blocks b) bci))
-
-(defn wanted? [(b (ptr Build)) (bci i64) (i i64)] (-> bool)
-  (!= (& (get (.live b) (+ (* bci (words b)) (/ i 64))) (<< (: 1 u64) (cast u64 (% i 64)))) (: 0 u64)))
-
-;;; A stop: a call of HotSpot's with what the interpreter needs to go on at `bci`, the
-;;; locals `live` has (by bits) and the whole stack, shown. `code` is the call, which
-;;; writes `clobbers`; with `sees`, HotSpot has the registers as they were while it runs.
-(defn stop! [(b (ptr Build)) (bci i64) (live (slice u64)) (code (slice u8)) (clobbers u64) (sees bool) (kind i64)] (-> u32)
-  (let [f (.f b)
-        heap (malloc-allocator)
-        (mut args) (ArrayList::new [u32] heap)
-        (mut flags) (ArrayList::new [u32] heap)
-        first (len (.slots b))]
-    (for [i (range 0 (top b))]
-      (let [k (kind-at b i)
-            want (or (>= i (locals b)) (bit-set? live i))
-            ; The second half of a long is wanted with the first.
-            whole (and (= k bc/HALF) (> i 0) (or (>= i (locals b)) (bit-set? live (- i 1))))]
-        (cond
-          (and want (< i (locals b)) (not (value-kind? k)) (!= k bc/HALF))
-            (panic "local {} is wanted at {} but nothing is in it" i bci)
-          (and want (value-kind? k))
-            (do (push! (mut args) (cir/use-var! f (var-of b i k)))
-                (push! (mut flags) (cast u32 cir/AF-SHOWN))
-                (push! (field b slots) (Slot :kind (cast u8 k) :shown true)))
-          (or whole (and want (= k bc/HALF))) (push! (field b slots) (Slot :kind (cast u8 bc/HALF) :shown false))
-          :else (push! (field b slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false)))))
-    ; The frame object HotSpot keeps a pc in, so it stays in the frame.
-    (push! (mut args) (.rescue b))
-    (push! (mut flags) (cast u32 cir/AF-SHOWN))
-    (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (: 255 u32) clobbers code cop/T-VOID)]
-      (when sees (cir/shim-sees! f call))
-      (cir-maps/site! (.maps b) call)
-      (push! (field b polls) (Poll :call call :bci bci :first first :locals (locals b) :stack (depth b) :kind kind))
-      (free! (mut args))
-      (free! (mut flags))
-      call)))
-
-;;; Before a branch back to `bci`: a poll, which shows what is wanted there. HotSpot
-;;; saves every register when it stops a thread at one.
-(defn poll! [(b (ptr Build)) (bci i64)] (-> void)
-  (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
-        (mut live) (ArrayList::new [u64] (malloc-allocator))]
-    (for [i (range 0 (words b))] (push! (mut live) (get (.live b) (+ (* bci (words b)) i))))
-    ; ldr x8, [x28, #polling page]; ldr wzr, [x8]
-    (words! (mut code) (| (: 0xF9400000 u32) (| (<< (cast u32 (/ (.polling-page (.vm b)) 8)) 10) (| (<< (: 28 u32) 5) (: 8 u32)))))
-    (words! (mut code) (: 0xB940011F u32))
-    (stop! b bci (slice live) (slice code) (<< (: 1 u64) 8) true POLL)
-    (free! (mut code))
-    (free! (mut live))))
-
-(const POLL 0)
-(const TRAP 1)
-
-;;; Every register a call that keeps none may write: x0 to x18, the link register, and the
-;;; floating ones. (The frame register, and x27 and x28, which HotSpot keeps, it does not.)
-(defn all-written [] (-> u64)
-  (| (: 0x7FFFF u64) (| (<< (: 1 u64) 30) (: 0xFFFFFFFF00000000 u64))))
-
-;;; Unless `ok`, back to the interpreter at `at`, the instruction there not done yet, for
-;;; `why` (a trap request as HotSpot encodes them): it does what compiled code does not.
-(defn check! [(b (ptr Build)) (at i64) (ok u32) (why i64)] (-> void)
-  (let [f (.f b)
-        on (cir/new-block! f)
-        off (cir/new-block! f)]
-    (cir/mark-cold! f off)
-    (cir/condbr! f ok on off)
-    (cir/set-block! f off)
-    (trap! b at why)
-    (cir/set-block! f on)))
-
-(defn trap! [(b (ptr Build)) (at i64) (why i64)] (-> void)
-  (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
-        (mut live) (live-at b at)
-        vm (.vm b)]
-    ; movz/movk w8, request; str w8, [x28, #pending]; x8 = the blob; blr x8
-    (words! (mut code) (| (: 0x52800000 u32) (| (<< (cast u32 (& why 0xffff)) 5) (: 8 u32))))
-    (words! (mut code) (| (: 0x72A00000 u32) (| (<< (cast u32 (& (>> why 16) 0xffff)) 5) (: 8 u32))))
-    (words! (mut code) (| (: 0xB9000000 u32) (| (<< (cast u32 (/ (.pending vm) 4)) 10) (| (<< (: 28 u32) 5) (: 8 u32)))))
-    (address! (mut code) 8 (.uncommon vm))
-    (words! (mut code) (: 0xD63F0100 u32))
-    (stop! b at (slice live) (slice code) (all-written) false TRAP)
-    (cir/unreachable! (.f b))
-    (free! (mut code))
-    (free! (mut live))))
-
-;;; movz and three movk: register `r` is `x`.
-(defn address! [(out (mut (ArrayList u8))) (r u32) (x u64)] (-> void)
-  (for [k (range 0 4)]
-    (let [part (cast u32 (& (>> x (cast u64 (* 16 k))) (: 0xffff u64)))]
-      (words! (mut out) (| (if (= k 0) (: 0xD2800000 u32) (: 0xF2800000 u32)) (| (<< (cast u32 k) 21) (| (<< part 5) r)))))))
-
-;;; The locals wanted before the instruction at `at`: from those wanted after its block,
-;;; back to it.
-(defn live-at [(b (ptr Build)) (at i64)] (-> (ArrayList u64))
-  (let [c (code-of b)
-        n (len (.bytes c))
-        (mut start) at
-        (mut set) (ArrayList::new [u64] (malloc-allocator))
-        (mut ats) (ArrayList::new [i64] (malloc-allocator))]
-    (while (not (get (.leaders b) start)) (set! start (- start 1)))
-    (let [(mut end) (+ at 1)]
-      (while (and (< end n) (not (get (.leaders b) end))) (set! end (+ end 1)))
-      (for [_ (range 0 (words b))] (push! (mut set) (: 0 u64)))
-      (let [(mut i) start]
-        (while (< i end) (do (push! (mut ats) i) (set! i (bc/next-at c i)))))
-      (live-out! b (mut set) (get ats (- (len ats) 1)) end)
-      (let [(mut j) (- (len ats) 1)]
-        (while (>= j 0)
-          (when (>= (get ats j) at) (touch! (mut set) (touch c (get ats j))))
-          (set! j (- j 1)))))
-    (free! (mut ats))
-    set))
-
-(defn words! [(code (mut (ArrayList u8))) (w u32)] (-> void)
-  (for [k (range 0 4)] (push! (mut code) (cast u8 (& (>> w (cast u32 (* 8 k))) (: 0xff u32))))))
 
 ;;; How many rounds a loop with no other in it goes between polls: as many as C2 strip
 ;;; mines a loop by (LoopStripMiningIter).
@@ -613,7 +224,7 @@
         (mut targets) (ArrayList::new [i64] heap)
         (mut values) (ArrayList::new [u64] heap)
         (mut blocks) (ArrayList::new [u32] heap)
-        key (op1! b cop/OP-SEXT cop/T-I64 (pop! b bc/INT) 32)]
+        key (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32)]
     (bc/switch-targets (code-of b) at (mut targets))
     (let [default (way! b at (get targets 0))]
       (for [k (range 0 (/ (- (len targets) 1) 2))]
@@ -629,9 +240,11 @@
 
 (defn return! [(b (ptr Build)) (kind i64)] (-> void)
   (let [f (.f b)]
+    ; What a constructor stored in final fields is seen by whoever sees the object.
+    (when (and (.constructor (.method b)) (.final-written b)) (objects/publish! b))
     (if (= kind bc/VOID)
         (cir/ret0! f)
-        (let [v (pop! b kind)
+        (let [v (take! b kind)
               n (cast i64 (.narrow (.method b)))]
           (cir/ret1! f (word! b kind (cond (= n 90) (op2! b cop/OP-AND bc/INT v (int! b 1))                                     ; Z
                              (= n 66) (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I8 v 0) 8)           ; B
@@ -639,14 +252,7 @@
                              (= n 83) (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 v 0) 16)         ; S
                              :else v)))))))
 
-;;; A value as a word, as CIR passes them: an int is extended.
-(defn word! [(b (ptr Build)) (kind i64) (v u32)] (-> u32)
-  (if (= kind bc/INT) (op1! b cop/OP-SEXT cop/T-I64 v 32) v))
-
 ;;; ---- instructions --------------------------------------------------------------------
-
-(defn local-kind [(op i64) (first i64)] (-> i64)
-  (let [i (- op first)] (cond (= i 0) bc/INT (= i 1) bc/LONG (= i 2) bc/FLOAT (= i 3) bc/DOUBLE :else bc/OBJECT)))
 
 ;;; The instruction at `at`. Whether the block goes on after it.
 (defn instruction! [(b (ptr Build)) (at i64)] (-> bool)
@@ -656,30 +262,31 @@
         (mut on) true]
     (cond
       (= op bc/NOP) (do)
-      (and (>= op bc/ICONST-M1) (<= op bc/ICONST-5)) (push! b bc/INT (int! b (- op 3)))
-      (or (= op bc/LCONST-0) (= op bc/LCONST-1)) (push! b bc/LONG (long! b (- op bc/LCONST-0)))
-      (and (>= op bc/FCONST-0) (<= op bc/FCONST-2)) (push! b bc/FLOAT (float! b (cast f64 (- op bc/FCONST-0))))
-      (or (= op bc/DCONST-0) (= op bc/DCONST-1)) (push! b bc/DOUBLE (double! b (cast f64 (- op bc/DCONST-0))))
-      (= op bc/BIPUSH) (push! b bc/INT (int! b (bc/s1 c (+ at 1))))
-      (= op bc/SIPUSH) (push! b bc/INT (int! b (bc/s2 c (+ at 1))))
+      (and (>= op bc/ICONST-M1) (<= op bc/ICONST-5)) (give! b bc/INT (int! b (- op 3)))
+      (or (= op bc/LCONST-0) (= op bc/LCONST-1)) (give! b bc/LONG (long! b (- op bc/LCONST-0)))
+      (and (>= op bc/FCONST-0) (<= op bc/FCONST-2)) (give! b bc/FLOAT (float! b (cast f64 (- op bc/FCONST-0))))
+      (or (= op bc/DCONST-0) (= op bc/DCONST-1)) (give! b bc/DOUBLE (double! b (cast f64 (- op bc/DCONST-0))))
+      (= op bc/BIPUSH) (give! b bc/INT (int! b (bc/s1 c (+ at 1))))
+      (= op bc/SIPUSH) (give! b bc/INT (int! b (bc/s2 c (+ at 1))))
       (or (= op bc/LDC) (= op bc/LDC-W) (= op bc/LDC2-W))
         (let [index (if (= op bc/LDC) (bc/u1 c (+ at 1)) (bc/u2 c (+ at 1)))
               entry (constant-at (.method b) index)
               kind (.kind entry)]
-          (cond (< kind 0) (do (decline! b "only numbers are loaded as constants yet") (do))
+          (cond (< kind 0) (do (trap! b at (.unresolved-trap (.vm b))) (set! on false))
+                (= kind bc/OBJECT) (give! b bc/OBJECT (object! b (p/cast i64 (.bits entry))))
                 :else (let [bits (.bits entry)]
-                        (cond (= kind bc/INT) (push! b bc/INT (int! b (p/cast i64 bits)))
-                              (= kind bc/LONG) (push! b bc/LONG (long! b (p/cast i64 bits)))
-                              (= kind bc/FLOAT) (push! b bc/FLOAT (float-bits! b (& bits (: 0xffffffff u64))))
-                              (= kind bc/DOUBLE) (push! b bc/DOUBLE (double-bits! b bits))
+                        (cond (= kind bc/INT) (give! b bc/INT (int! b (p/cast i64 bits)))
+                              (= kind bc/LONG) (give! b bc/LONG (long! b (p/cast i64 bits)))
+                              (= kind bc/FLOAT) (give! b bc/FLOAT (float-bits! b (& bits (: 0xffffffff u64))))
+                              (= kind bc/DOUBLE) (give! b bc/DOUBLE (double-bits! b bits))
                               :else (decline! b "a constant of a kind that is not compiled yet")))))
-      (= op bc/ACONST-NULL) (push! b bc/OBJECT (long! b 0))
-      (and (>= op bc/ILOAD) (<= op bc/ALOAD)) (let [k (local-kind op bc/ILOAD)] (push! b k (load b (bc/u1 c (+ at 1)) k)))
+      (= op bc/ACONST-NULL) (give! b bc/OBJECT (long! b 0))
+      (and (>= op bc/ILOAD) (<= op bc/ALOAD)) (let [k (local-kind op bc/ILOAD)] (give! b k (load b (bc/u1 c (+ at 1)) k)))
       (and (>= op bc/ILOAD-0) (<= op bc/ALOAD-3))
-        (let [k (local-kind (+ bc/ILOAD (/ (- op bc/ILOAD-0) 4)) bc/ILOAD)] (push! b k (load b (% (- op bc/ILOAD-0) 4) k)))
-      (and (>= op bc/ISTORE) (<= op bc/ASTORE)) (let [k (local-kind op bc/ISTORE)] (store! b (bc/u1 c (+ at 1)) k (pop! b k)))
+        (let [k (local-kind (+ bc/ILOAD (/ (- op bc/ILOAD-0) 4)) bc/ILOAD)] (give! b k (load b (% (- op bc/ILOAD-0) 4) k)))
+      (and (>= op bc/ISTORE) (<= op bc/ASTORE)) (let [k (local-kind op bc/ISTORE)] (store! b (bc/u1 c (+ at 1)) k (take! b k)))
       (and (>= op bc/ISTORE-0) (<= op bc/ASTORE-3))
-        (let [k (local-kind (+ bc/ISTORE (/ (- op bc/ISTORE-0) 4)) bc/ISTORE)] (store! b (% (- op bc/ISTORE-0) 4) k (pop! b k)))
+        (let [k (local-kind (+ bc/ISTORE (/ (- op bc/ISTORE-0) 4)) bc/ISTORE)] (store! b (% (- op bc/ISTORE-0) 4) k (take! b k)))
       (= op bc/POP) (shuffle! b 1 [])
       (= op bc/POP2) (shuffle! b 2 [])
       (= op bc/DUP) (shuffle! b 1 [0 0])
@@ -689,11 +296,11 @@
       (= op bc/DUP2-X1) (shuffle! b 3 [1 2 0 1 2])
       (= op bc/DUP2-X2) (shuffle! b 4 [2 3 0 1 2 3])
       (= op bc/SWAP) (shuffle! b 2 [1 0])
-      (and (>= op bc/IALOAD) (<= op bc/SALOAD)) (array-load! b at op)
-      (and (>= op bc/IASTORE) (<= op bc/SASTORE)) (array-store! b at op)
+      (and (>= op bc/IALOAD) (<= op bc/SALOAD)) (objects/array-load! b at op)
+      (and (>= op bc/IASTORE) (<= op bc/SASTORE)) (objects/array-store! b at op)
       (= op 190) (let [a (peek b 0 bc/OBJECT)]
                    (not-null! b at a)
-                   (push! b bc/INT (length! b (pop! b bc/OBJECT))))
+                   (give! b bc/INT (objects/length! b (take! b bc/OBJECT))))
       (and (>= op bc/IADD) (<= op bc/DREM)) (binary! b at op)
       (and (>= op bc/INEG) (<= op bc/DNEG)) (negate! b op)
       (and (>= op bc/ISHL) (<= op 125)) (shift! b op)
@@ -702,22 +309,29 @@
       (and (>= op bc/I2L) (<= op bc/I2S)) (convert! b op)
       (and (>= op bc/LCMP) (<= op bc/DCMPG)) (compare! b op)
       (and (>= op bc/IFEQ) (<= op bc/IFLE))
-        (let [x (pop! b bc/INT)] (branch! b at (icmp! b (int-predicate (- op bc/IFEQ)) x (int! b 0))) (set! on false))
+        (let [x (take! b bc/INT)] (branch! b at (icmp! b (int-predicate (- op bc/IFEQ)) x (int! b 0))) (set! on false))
       (and (>= op bc/IF-ICMPEQ) (<= op 164))
-        (let [y (pop! b bc/INT) x (pop! b bc/INT)] (branch! b at (icmp! b (int-predicate (- op bc/IF-ICMPEQ)) x y)) (set! on false))
+        (let [y (take! b bc/INT) x (take! b bc/INT)] (branch! b at (icmp! b (int-predicate (- op bc/IF-ICMPEQ)) x y)) (set! on false))
       (or (= op bc/GOTO) (= op bc/GOTO-W)) (do (go! b at (bc/target c at)) (set! on false))
       (or (= op bc/TABLESWITCH) (= op bc/LOOKUPSWITCH)) (do (switch! b at) (set! on false))
       (or (= op bc/IFNULL) (= op bc/IFNONNULL))
-        (let [x (pop! b bc/OBJECT)] (branch! b at (icmp! b (if (= op bc/IFNULL) cir/P-EQ cir/P-NE) x (long! b 0))) (set! on false))
+        (let [x (take! b bc/OBJECT)] (branch! b at (icmp! b (if (= op bc/IFNULL) cir/P-EQ cir/P-NE) x (long! b 0))) (set! on false))
       (or (= op 165) (= op bc/IF-ACMPNE))
-        (let [y (pop! b bc/OBJECT) x (pop! b bc/OBJECT)] (branch! b at (icmp! b (if (= op 165) cir/P-EQ cir/P-NE) x y)) (set! on false))
+        (let [y (take! b bc/OBJECT) x (take! b bc/OBJECT)] (branch! b at (icmp! b (if (= op 165) cir/P-EQ cir/P-NE) x y)) (set! on false))
       (and (>= op bc/IRETURN) (<= op bc/ARETURN)) (do (return! b (local-kind (- op (- bc/IRETURN bc/ILOAD)) bc/ILOAD)) (set! on false))
       (= op bc/RETURN) (do (return! b bc/VOID) (set! on false))
+      (and (>= op bc/GETSTATIC) (<= op 181)) (set! on (objects/field! b at op))
+      (and (>= op 182) (<= op 185)) (set! on (calls/call! b at op))
+      (= op bc/NEW) (set! on (objects/new! b at))
+      (or (= op 188) (= op 189)) (set! on (objects/array! b at op))
+      (= op bc/MULTIANEWARRAY) (set! on (objects/arrays! b at))
+      (= op 191) (do (throw! b at) (set! on false))
+      (or (= op 192) (= op 193)) (set! on (objects/cast! b at op))
       (= op bc/WIDE)
         (let [op2 (bc/u1 c (+ at 1)) i (bc/u2 c (+ at 2))]
           (cond (= op2 bc/IINC) (store! b i bc/INT (op2! b cop/OP-ADD bc/INT (load b i bc/INT) (int! b (bc/s2 c (+ at 4)))))
-                (and (>= op2 bc/ILOAD) (<= op2 bc/ALOAD)) (let [k (local-kind op2 bc/ILOAD)] (push! b k (load b i k)))
-                (and (>= op2 bc/ISTORE) (<= op2 bc/ASTORE)) (let [k (local-kind op2 bc/ISTORE)] (store! b i k (pop! b k)))
+                (and (>= op2 bc/ILOAD) (<= op2 bc/ALOAD)) (let [k (local-kind op2 bc/ILOAD)] (give! b k (load b i k)))
+                (and (>= op2 bc/ISTORE) (<= op2 bc/ASTORE)) (let [k (local-kind op2 bc/ISTORE)] (store! b i k (take! b k)))
                 :else (decline! b "a wide instruction that is not compiled yet")))
       :else (do (decline! b (opcode-reason op)) (set! on false)))
     on))
@@ -726,11 +340,31 @@
   (cond (= i 0) cir/P-EQ (= i 1) cir/P-NE (= i 2) cir/P-SLT (= i 3) cir/P-SGE (= i 4) cir/P-SGT :else cir/P-SLE))
 
 (defn opcode-reason [(op i64)] (-> String)
-  (cond (and (>= op bc/GETSTATIC) (<= op 181)) "fields are not compiled yet"
-        (or (= op bc/NEW) (= op 188) (= op 189) (= op bc/MULTIANEWARRAY)) "allocation is not compiled yet"
-        (or (= op 191) (= op 192) (= op 193) (= op 194) (= op 195)) "athrow, casts and monitors are not compiled yet"
-        (and (>= op 182) (<= op bc/INVOKEDYNAMIC)) "calls are not compiled yet"
+  (cond (or (= op 194) (= op 195)) "monitors are not compiled yet"
+        (= op bc/INVOKEDYNAMIC) "invokedynamic is not compiled yet"
         :else "an instruction that is not compiled yet"))
+
+;;; athrow: out of the method, if nothing in it catches anything; what is caught, and what a
+;;; debugger wants to see, the interpreter throws.
+(defn throw! [(b (ptr Build)) (at i64)] (-> void)
+  (if (> (len (.handlers (.method b))) 0)
+      (trap! b at (.thrown-trap (.vm b)))
+      (let [f (.f b)
+            x (peek b 0 bc/OBJECT)
+            registers [(: 0 u32)]
+            code [(: 0x00 u8) 0x00 0x00 0x14]]          ; b, to where exceptions leave
+        (not-null! b at x)
+        (check! b at (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 (thread! b) (.post-exceptions (.vm b)) 4 false) (long! b 0))
+                (.thrown-trap (.vm b)))
+        (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
+              (mut regs) (ArrayList::new [u32] (malloc-allocator))]
+          (push! (mut args) x)
+          (push! (mut regs) (get registers 0))
+          (let [call (cir/shimcall! f (cir/none) (mut args) (mut regs) NOTHING (: 0 u64) code cop/T-VOID)]
+            (cir/shim-fix! f call 0 (cast u32 asm/R-HERE) (.leave b)))
+          (free! (mut args))
+          (free! (mut regs)))
+        (cir/unreachable! f))))
 
 ;;; From where block `bci` begins to where the next does.
 (defn block! [(b (ptr Build)) (bci i64)] (-> void)
@@ -754,121 +388,20 @@
     ; With the stack as the block left it, as the ways on from it take it.
     (write-unwritten! b)))
 
-;;; ---- which locals are wanted where ---------------------------------------------------
-
-;;; What the instruction at `at` does to local slots: the first it reads or writes, how
-;;; many (2 for a long or a double), and whether it writes them (iinc reads first).
-(defstruct Touch [(slot i64) (count i64) (writes bool) (reads bool)])
-
-(defn touch [(c (ptr bc/Bytecode)) (at i64)] (-> Touch)
-  (let [op (bc/u1 c at)
-        wide-op (if (= op bc/WIDE) (bc/u1 c (+ at 1)) op)
-        index (if (= op bc/WIDE) (bc/u2 c (+ at 2)) (bc/u1 c (+ at 1)))]
-    (cond
-      (and (>= wide-op bc/ILOAD) (<= wide-op bc/ALOAD))
-        (Touch :slot index :count (bc/slots (local-kind wide-op bc/ILOAD)) :writes false :reads true)
-      (and (>= op bc/ILOAD-0) (<= op bc/ALOAD-3))
-        (Touch :slot (% (- op bc/ILOAD-0) 4) :count (bc/slots (local-kind (+ bc/ILOAD (/ (- op bc/ILOAD-0) 4)) bc/ILOAD)) :writes false :reads true)
-      (and (>= wide-op bc/ISTORE) (<= wide-op bc/ASTORE))
-        (Touch :slot index :count (bc/slots (local-kind wide-op bc/ISTORE)) :writes true :reads false)
-      (and (>= op bc/ISTORE-0) (<= op bc/ASTORE-3))
-        (Touch :slot (% (- op bc/ISTORE-0) 4) :count (bc/slots (local-kind (+ bc/ISTORE (/ (- op bc/ISTORE-0) 4)) bc/ISTORE)) :writes true :reads false)
-      (= wide-op bc/IINC) (Touch :slot index :count 1 :writes false :reads true)
-      (= wide-op bc/RET) (Touch :slot index :count 1 :writes false :reads true)
-      :else (Touch :slot 0 :count 0 :writes false :reads false))))
-
-(defn bit-of [(i i64)] (-> u64) (<< (: 1 u64) (cast u64 (% i 64))))
-(defn bit-set? [(set (slice u64)) (i i64)] (-> bool) (!= (& (get set (/ i 64)) (bit-of i)) (: 0 u64)))
-
-;;; The locals wanted as each block is entered, until nothing changes.
-(defn liveness! [(b (ptr Build))] (-> void)
-  (let [c (code-of b)
-        n (len (.bytes c))
-        w (words b)
-        heap (malloc-allocator)
-        (mut starts) (ArrayList::new [i64] heap)
-        (mut targets) (ArrayList::new [i64] heap)
-        (mut set) (ArrayList::new [u64] heap)
-        (mut changed) true]
-    (for [at (range 0 n)] (when (get (.leaders b) at) (push! (mut starts) at)))
-    (for [_ (range 0 w)] (push! (mut set) (: 0 u64)))
-    (while changed
-      (set! changed false)
-      ; Backwards, block by block, each from the blocks after it.
-      (let [(mut k) (- (len starts) 1)]
-        (while (>= k 0)
-          (let [start (get starts k)
-                end (if (< (+ k 1) (len starts)) (get starts (+ k 1)) n)
-                (mut ats) (ArrayList::new [i64] heap)
-                (mut at) start]
-            (for [i (range 0 w)] (set! (mut set) i (: 0 u64)))
-            (while (< at end) (do (push! (mut ats) at) (set! at (bc/next-at c at))))
-            ; What follows the last instruction.
-            (live-out! b (mut set) (get ats (- (len ats) 1)) end)
-            (let [(mut j) (- (len ats) 1)]
-              (while (>= j 0)
-                (touch! (mut set) (touch c (get ats j)))
-                (set! j (- j 1))))
-            (for [i (range 0 w)]
-              (let [old (get (.live b) (+ (* start w) i))]
-                (when (!= old (get set i)) (set! changed true) (set! (field b live) (+ (* start w) i) (get set i)))))
-            (free! (mut ats)))
-          (set! k (- k 1)))))
-    (free! (mut starts))
-    (free! (mut targets))
-    (free! (mut set))))
-
-;;; Into `set`, what is wanted after `last`, the last instruction of a block that ends
-;;; before `end`.
-(defn live-out! [(b (ptr Build)) (set (mut (ArrayList u64))) (last i64) (end i64)] (-> void)
-  (let [(mut next) (ArrayList::new [i64] (malloc-allocator))]
-    (successors! (code-of b) last end (mut next))
-    (for [i (range 0 (len next))] (merge! b (mut set) (get next i)))
-    (free! (mut next))))
-
-;;; Into `out`, where a block goes on to whose last instruction is `last`, and which ends
-;;; before `end`.
-(defn successors! [(c (ptr bc/Bytecode)) (last i64) (end i64) (out (mut (ArrayList i64)))] (-> void)
-  (let [op (bc/u1 c last)
-        (mut targets) (ArrayList::new [i64] (malloc-allocator))]
-    (when (and (not (bc/ends? op)) (< end (len (.bytes c)))) (push! (mut out) end))
-    (when (bc/branch? op) (push! (mut out) (bc/target c last)))
-    (when (or (= op bc/TABLESWITCH) (= op bc/LOOKUPSWITCH))
-      (bc/switch-targets c last (mut targets))
-      (push! (mut out) (get targets 0))
-      (for [j (range 0 (/ (- (len targets) 1) 2))] (push! (mut out) (get targets (+ 2 (* 2 j))))))
-    (free! (mut targets))))
-
-;;; What is wanted before an instruction that touches locals as `t` says, from what is after.
-(defn touch! [(set (mut (ArrayList u64))) (t Touch)] (-> void)
-  (for [s (range (.slot t) (+ (.slot t) (.count t)))]
-    (when (.writes t) (set! (mut set) (/ s 64) (& (get set (/ s 64)) (^ (bit-of s) (: 0xffffffffffffffff u64)))))
-    (when (.reads t) (set! (mut set) (/ s 64) (| (get set (/ s 64)) (bit-of s))))))
-
-(defn merge! [(b (ptr Build)) (set (mut (ArrayList u64))) (bci i64)] (-> void)
-  (for [i (range 0 (words b))]
-    (set! (mut set) i (| (get set i) (get (.live b) (+ (* bci (words b)) i))))))
-
 ;;; ---- the function --------------------------------------------------------------------
 
-;;; Every argument but those of a static method's own, of which only so many go in
-;;; registers: HotSpot passes Java's first int in the second integer register, as the
-;;; C convention does with something before it.
-(defn fits? [(m (ptr Method))] (-> bool)
-  (let [(mut ints) 0 (mut floats) 0]
-    (for [k (.arguments m)]
-      (if (or (= (cast i64 k) bc/FLOAT) (= (cast i64 k) bc/DOUBLE)) (set! floats (+ floats 1)) (set! ints (+ ints 1))))
-    (and (<= ints 7) (<= floats 8))))
-
-(defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (tests (ptr cir-rounds/Rounds)) (m (ptr Method)) (vm Vm)] (-> Build)
+(defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (tests (ptr cir-rounds/Rounds)) (m (ptr Method)) (vm Vm)
+             (asker (ptr ask/Asker)) (maker (ptr code/Maker)) (names (ptr (ArrayList u32))) (leave u32)] (-> Build)
   (let [heap (malloc-allocator)
         c (field m code)
         n (len (.bytes c))
         w (+ (.locals c) (.stack c))
-        (mut leaders) (bc/leaders c)
+        (mut leaders) (leaders-of m)
         (mut block-at) (ArrayList::new [i64] heap)
         method-loops (loops-of c (mut leaders) (mut block-at))
         (mut b) (Build :f f :maps maps :tests tests :method m :vm vm
+                       :asker asker :maker maker :data-names names :leave leave :objects (ArrayList::new [i64] heap)
+                       :receiver (cir/none) :final-written false
                        :leaders leaders
                        :blocks (ArrayList::new [u32] heap) :entered (ArrayList::new [u8] heap)
                        :depths (ArrayList::new [i64] heap) :live (ArrayList::new [u64] heap)
@@ -913,7 +446,13 @@
       (free! (mut next))
       l)))
 
+(defn leaders-of [(m (ptr Method))] (-> (ArrayList bool))
+  (let [(mut l) (bc/leaders (field m code))]
+    (for [h (.handlers m)] (set! (mut l) (.target h) true))
+    l))
+
 (defn free-build! [(b (ptr Build))] (-> void)
+  (free! (field b objects))
   (free! (field b leaders))
   (free! (field b blocks))
   (free! (field b entered))
@@ -936,15 +475,19 @@
         m (.method b)]
     (cir/reset! f "method")
     (cir/set-block! f (cir/new-block! f))
-    (when (not (fits? m)) (decline! b "more arguments than go in registers"))
-    (cir/arg! f cop/T-I64 false)
-    (let [(mut slot) 0]
-      (for [k (.arguments m)]
-        (let [kind (cast i64 k)]
-          (let [a (cir/arg! f (if (= kind bc/INT) cop/T-I64 (type-of kind)) false)]
-            (store! b slot kind (cond (= kind bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 a 0)
-                                      (= kind bc/OBJECT) (tracked! b a)
-                                      :else a)))
+    (when (not (calls/fits? (slice (.arguments m)))) (decline! b "more arguments than go in registers"))
+    ; HotSpot passes Java's first int in the second register, and the eighth in the first.
+    (let [last (cir/arg! f cop/T-I64 false)
+          (mut slot) 0]
+      (for [i (range 0 (len (.arguments m)))]
+        (let [kind (cast i64 (get (.arguments m) i))
+              a (if (= (calls/register-of (slice (.arguments m)) i) (: 0 u32))
+                    last
+                    (cir/arg! f (if (= kind bc/INT) cop/T-I64 (type-of kind)) false))]
+          (store! b slot kind (cond (= kind bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 a 0)
+                                    (= kind bc/OBJECT) (tracked! b a)
+                                    :else a))
+          (when (and (= i 0) (not (.static m))) (set! (.receiver b) a))
           (set! slot (+ slot (bc/slots kind))))))
     (set! (.rescue b) (cir/alloca! f 8 8))))
 

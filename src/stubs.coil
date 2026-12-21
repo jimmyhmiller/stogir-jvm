@@ -1,0 +1,100 @@
+;;; Code between compiled code and the VM that is no method's, made once: a call of a
+;;; function of the VM's, and the way an exception goes out of a method.
+(module jvm.stubs)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "jvm.a64" :as a64)
+(import "jvm.ask" :as ask)
+
+(const X0 (: 0 u32))
+(const X1 (: 1 u32))
+(const X3 (: 3 u32))
+(const X8 (: 8 u32))
+(const X9 (: 9 u32))
+(const X10 (: 10 u32))
+
+;;; Where they are.
+(defstruct Stubs [(vm-call u64) (unwind u64)])
+
+(defn stubs! [(a (ptr ask/Asker))] (-> Stubs)
+  (let [(mut call) (ArrayList::new [u8] (malloc-allocator))
+        (mut out) (ArrayList::new [u8] (malloc-allocator))
+        entry (p/cast u64 (ask/needed a ask/ADDRESS "SharedRuntime::exception_handler_for_return_address"))
+        returns (vm-call! (mut call) a entry)
+        _ (do (unwind! (mut out) entry) 0)
+        s (Stubs :vm-call (install! a (slice call) returns) :unwind (install! a (slice out) -1))]
+    (free! (mut call))
+    (free! (mut out))
+    s))
+
+(defn install! [(a (ptr ask/Asker)) (code (slice u8)) (returns i64)] (-> u64)
+  (let [(mut words) (ArrayList::new [u64] (malloc-allocator))]
+    (push! (mut words) (cast u64 (len code)))
+    (push! (mut words) (p/cast u64 returns))
+    (code-words! (mut words) code)
+    (let [at (ask/stub! a (slice words))]
+      (free! (mut words))
+      at)))
+
+;;; Code, eight bytes to a word.
+(defn code-words! [(words (mut (ArrayList u64))) (code (slice u8))] (-> void)
+  (for [i (range 0 (/ (+ (len code) 7) 8))]
+    (let [(mut w) (: 0 u64)]
+      (for [k (range 0 8)]
+        (when (< (+ (* i 8) k) (len code))
+          (set! w (| w (<< (cast u64 (get code (+ (* i 8) k))) (cast u64 (* 8 k)))))))
+      (push! (mut words) w))))
+
+;;; Exception x0 out of a method whose frame is gone, to where x30 returns to: the VM says
+;;; what is there for it, and is given the exception in x0 and that place in x3.
+(defn unwind! [(out (mut (ArrayList u8))) (entry u64)] (-> void)
+  (a64/word! (mut out) (: 0xA9BF03FE u32))                         ; stp x30, x0, [sp, #-16]!
+  (a64/mov! (mut out) X0 a64/THREAD)
+  (a64/mov! (mut out) X1 a64/LR)
+  (a64/address! (mut out) X8 entry)
+  (a64/blr! (mut out) X8)
+  (a64/mov! (mut out) X1 X0)
+  (a64/word! (mut out) (: 0xA8C103FE u32))                         ; ldp x30, x0, [sp], #16
+  (a64/mov! (mut out) X3 a64/LR)
+  (a64/br! (mut out) X1))
+
+;;; A call of x9, which takes the thread and x1 on, may stop the thread and move objects,
+;;; and leaves an object in the thread: that in x0. An exception it leaves instead goes
+;;; out of here as out of a method. Where the call returns to.
+(defn vm-call! [(out (mut (ArrayList u8))) (a (ptr ask/Asker)) (entry u64)] (-> i64)
+  (let [anchor (ask/needed a ask/FIELD "JavaThread::_anchor")
+        sp (+ anchor (ask/needed a ask/FIELD "JavaFrameAnchor::_last_Java_sp"))
+        fp (+ anchor (ask/needed a ask/FIELD "JavaFrameAnchor::_last_Java_fp"))
+        pc (+ anchor (ask/needed a ask/FIELD "JavaFrameAnchor::_last_Java_pc"))
+        result (ask/needed a ask/FIELD "JavaThread::_vm_result")
+        pending (ask/needed a ask/FIELD "ThreadShadow::_pending_exception")]
+    (a64/enter! (mut out))
+    (a64/store! (mut out) a64/FP a64/THREAD fp)
+    (let [at (len out)]
+      (a64/word! (mut out) (: 0 u32))                              ; adr x10, where it returns to
+      (a64/store! (mut out) X10 a64/THREAD pc)
+      (a64/mov-sp! (mut out) X10 a64/SP)
+      (a64/store! (mut out) X10 a64/THREAD sp)
+      (a64/mov! (mut out) X0 a64/THREAD)
+      (a64/blr! (mut out) X9)
+      (let [returns (len out)]
+        (a64/set-word! (mut out) at (| (a64/near-address X10) (<< (cast u32 (/ (- returns at) 4)) 5)))
+        (a64/store! (mut out) a64/ZR a64/THREAD sp)
+        (a64/store! (mut out) a64/ZR a64/THREAD fp)
+        (a64/store! (mut out) a64/ZR a64/THREAD pc)
+        (a64/load! (mut out) X0 a64/THREAD result)
+        (a64/store! (mut out) a64/ZR a64/THREAD result)
+        (a64/load! (mut out) X10 a64/THREAD pending)
+        (a64/leave! (mut out))
+        (a64/skip-if-zero! (mut out) X10 (+ 2 (unwind-length entry)))
+        (a64/store! (mut out) a64/ZR a64/THREAD pending)
+        (a64/mov! (mut out) X0 X10)
+        (unwind! (mut out) entry)
+        (a64/ret! (mut out))
+        returns))))
+
+(defn unwind-length [(entry u64)] (-> i64)
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (unwind! (mut out) entry)
+    (let [n (/ (len out) 4)] (free! (mut out)) n)))

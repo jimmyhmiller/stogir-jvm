@@ -12,9 +12,9 @@ import jdk.vm.ci.code.Location;
 import jdk.vm.ci.code.Register;
 import jdk.vm.ci.code.StackSlot;
 import jdk.vm.ci.code.site.Call;
+import jdk.vm.ci.code.site.ConstantReference;
 import jdk.vm.ci.code.site.DataPatch;
 import jdk.vm.ci.code.site.DataSectionReference;
-import jdk.vm.ci.code.site.ExceptionHandler;
 import jdk.vm.ci.code.site.Infopoint;
 import jdk.vm.ci.code.site.InfopointReason;
 import jdk.vm.ci.code.site.Mark;
@@ -23,18 +23,27 @@ import jdk.vm.ci.hotspot.HotSpotCompilationRequest;
 import jdk.vm.ci.hotspot.HotSpotCompilationRequestResult;
 import jdk.vm.ci.hotspot.HotSpotCompiledCode;
 import jdk.vm.ci.hotspot.HotSpotCompiledNmethod;
-import jdk.vm.ci.hotspot.HotSpotForeignCallTarget;
 import jdk.vm.ci.hotspot.HotSpotJVMCIRuntime;
+import jdk.vm.ci.hotspot.HotSpotObjectConstant;
 import jdk.vm.ci.hotspot.HotSpotReferenceMap;
+import jdk.vm.ci.hotspot.HotSpotResolvedJavaField;
 import jdk.vm.ci.hotspot.HotSpotResolvedJavaMethod;
+import jdk.vm.ci.hotspot.HotSpotResolvedObjectType;
 import jdk.vm.ci.hotspot.HotSpotVMConfigStore;
 import jdk.vm.ci.meta.Assumptions;
 import jdk.vm.ci.meta.DeoptimizationAction;
 import jdk.vm.ci.meta.DeoptimizationReason;
+import jdk.vm.ci.meta.ConstantReflectionProvider;
+import jdk.vm.ci.meta.ExceptionHandler;
 import jdk.vm.ci.meta.JavaConstant;
+import jdk.vm.ci.meta.JavaField;
 import jdk.vm.ci.meta.JavaKind;
+import jdk.vm.ci.meta.JavaMethod;
+import jdk.vm.ci.meta.JavaType;
 import jdk.vm.ci.meta.JavaValue;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
+import jdk.vm.ci.meta.ResolvedJavaType;
+import jdk.vm.ci.meta.VMConstant;
 import jdk.vm.ci.meta.PlatformKind;
 import jdk.vm.ci.meta.PrimitiveConstant;
 import jdk.vm.ci.meta.Value;
@@ -68,6 +77,18 @@ public final class Glue extends JVMCIServiceLocator {
     static final class Kind extends ValueKind<Kind> {
         Kind(PlatformKind kind) { super(kind); }
         @Override public Kind changeType(PlatformKind kind) { return new Kind(kind); }
+    }
+
+    /** To read where the VM has a class's own structure, which its java.lang.Class says. */
+    static final sun.misc.Unsafe unsafe;
+    static {
+        try {
+            java.lang.reflect.Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            unsafe = (sun.misc.Unsafe) f.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
     }
 
     /** The Coil compiler: what to install, or null with the reason in the request. */
@@ -111,7 +132,9 @@ public final class Glue extends JVMCIServiceLocator {
 
         // What the compiler asks, by number (src/glue.coil).
         static final int ENTRY_BCI = 1, MAX_LOCALS = 2, MAX_STACK = 3, IS_STATIC = 4, HANDLERS = 5, ID = 6, SYNCHRONIZED = 7,
-            CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13;
+            CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
+            CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
+            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25;
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7;
 
@@ -141,8 +164,106 @@ public final class Glue extends JVMCIServiceLocator {
                 case ARRAY_SCALE: return runtime.getHostJVMCIBackend().getMetaAccess().getArrayIndexScale(JavaKind.values()[(int) a]);
                 // How often method a's compiled code went back to the interpreter for reason b.
                 case LEFT: return method(a).getProfilingInfo().getDeoptimizationCount(DeoptimizationReason.values()[(int) b]);
+                // Entry b of a's constant pool, a string or a class, as a reference.
+                case CONSTANT_OBJECT: {
+                    Object c = method(a).getConstantPool().lookupConstant((int) b);
+                    if (c instanceof ResolvedJavaType) c = reflection().asJavaClass((ResolvedJavaType) c);
+                    return c instanceof HotSpotObjectConstant ? handle(c) : -1;
+                }
+                // What instruction (b & 255) of method a names by entry b >> 8: -1 if that is
+                // not known yet, or its class is not ready, which the interpreter sees to.
+                case FIELD_AT: {
+                    int opcode = (int) (b & 255);
+                    JavaField f = method(a).getConstantPool().lookupField((int) (b >> 8), method(a), opcode);
+                    if (!(f instanceof HotSpotResolvedJavaField)) return -1;
+                    HotSpotResolvedJavaField r = (HotSpotResolvedJavaField) f;
+                    boolean isStatic = opcode == 178 || opcode == 179;
+                    if (r.isStatic() != isStatic || (isStatic && !r.getDeclaringClass().isInitialized())) return -1;
+                    return handle(r);
+                }
+                case FIELD_FACT: {
+                    HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) handles.get((int) a);
+                    switch ((int) b) {
+                        case 0: return f.getOffset();
+                        case 1: return f.getJavaKind().ordinal();
+                        case 2: return f.isVolatile() ? 1 : 0;
+                        case 3: return f.isFinal() ? 1 : 0;
+                        case 4: return handle(reflection().asJavaClass(f.getDeclaringClass()));
+                        // Whether its value is known for good: 1 a number, 2 null, 3 an object.
+                        case 5: {
+                            if (!f.isStatic() || !f.isFinal()) return 0;
+                            JavaConstant c = reflection().readFieldValue(f, null);
+                            return c == null ? 0 : c.getJavaKind() != JavaKind.Object ? 1 : c.isNull() ? 2 : 3;
+                        }
+                        default: throw new IllegalArgumentException("no fact " + b + " of a field");
+                    }
+                }
+                // That value: a number's bits, or a reference.
+                case FIELD_VALUE: {
+                    JavaConstant c = reflection().readFieldValue((HotSpotResolvedJavaField) handles.get((int) a), null);
+                    return c instanceof PrimitiveConstant ? ((PrimitiveConstant) c).getRawValue() : handle(c);
+                }
+                case CALLEE_AT: {
+                    int opcode = (int) (b & 255);
+                    if (opcode == 186) return -1;
+                    JavaMethod m = method(a).getConstantPool().lookupMethod((int) (b >> 8), opcode, method(a));
+                    if (!(m instanceof HotSpotResolvedJavaMethod)) return -1;
+                    HotSpotResolvedJavaMethod r = (HotSpotResolvedJavaMethod) m;
+                    if (r.isStatic() != (opcode == 184) || (r.isStatic() && !r.getDeclaringClass().isInitialized())) return -1;
+                    return handle(r);
+                }
+                case CALLEE_FACT: switch ((int) b) {
+                    // Whether whatever receiver it is called on, this is what runs.
+                    case 0: return method(a).canBeStaticallyBound() ? 1 : 0;
+                    // Whether a call of it takes something the bytecode does not show.
+                    case 1: return method(a).getDeclaringClass().getName().equals("Ljava/lang/invoke/MethodHandle;")
+                        || method(a).getDeclaringClass().getName().equals("Ljava/lang/invoke/VarHandle;") ? 1 : 0;
+                    case 2: return method(a).isJavaLangObjectInit() ? 1 : 0;
+                    default: throw new IllegalArgumentException("no fact " + b + " of a method that is called");
+                }
+                case TYPE_AT: {
+                    JavaType t = method(a).getConstantPool().lookupType((int) (b >> 8), (int) (b & 255));
+                    return t instanceof HotSpotResolvedObjectType ? handle(t) : -1;
+                }
+                case TYPE_FACT: {
+                    HotSpotResolvedObjectType t = (HotSpotResolvedObjectType) handles.get((int) a);
+                    switch ((int) b) {
+                        case 0: return unsafe.getLong(runtime.getMirror(t), ((Number) config.getFields().get("java_lang_Class::_klass_offset").value).longValue());
+                        // The size of one, if `new` makes one without more ado; else 0.
+                        case 1: return t.isArray() || t.isInterface() || t.isAbstract() || !t.isInitialized()
+                            || t.layoutHelper() <= 0 || (t.layoutHelper() & 1) != 0 ? 0 : t.instanceSize();
+                        // Where a class that extends it has it, among its own.
+                        case 2: return t.superCheckOffset();
+                        // Whether nothing extends it.
+                        case 3: return t.isLeaf() ? 1 : 0;
+                        default: throw new IllegalArgumentException("no fact " + b + " of a type");
+                    }
+                }
+                // The type of an array of a; of a primitive kind a.
+                case TYPE_ARRAY: return handle(((HotSpotResolvedObjectType) handles.get((int) a)).getArrayClass());
+                case PRIMITIVE_ARRAY: return handle(runtime.getHostJVMCIBackend().getMetaAccess()
+                    .lookupJavaType(java.lang.reflect.Array.newInstance(JavaKind.values()[(int) a].toJavaClass(), 0).getClass()));
+                // Handler b >> 2 of method a: where what it is for begins and ends, and it.
+                case HANDLER_FACT: {
+                    ExceptionHandler h = method(a).getExceptionHandlers()[(int) (b >> 2)];
+                    return (b & 3) == 0 ? h.getStartBCI() : (b & 3) == 1 ? h.getEndBCI() : h.getHandlerBCI();
+                }
+                case METHOD_FACT: switch ((int) b) {
+                    case 0: return method(a).isConstructor() ? 1 : 0;
+                    default: throw new IllegalArgumentException("no fact " + b + " of a method");
+                }
                 default: throw new IllegalArgumentException("no question " + what);
             }
+        }
+
+        ConstantReflectionProvider reflection() { return runtime.getHostJVMCIBackend().getConstantReflection(); }
+
+        /** The number of `o`, the same each time for the same. */
+        long handle(Object o) {
+            int i = handles.indexOf(o);
+            if (i >= 0) return i;
+            handles.add(o);
+            return handles.size() - 1;
         }
 
         public byte[] bytes(int what, long a) {
@@ -181,7 +302,8 @@ public final class Glue extends JVMCIServiceLocator {
         // In words (src/out.coil): the code's size, the frame's, where in it the deopt
         // rescue slot is (-1 for none), the data section's size, how many sites; the
         // code and the data, eight bytes to a word; then sites, each a kind and its pc.
-        static final int MARK = 1, FOREIGN = 2, DATA = 3, SAFEPOINT = 4, HANDLER = 5;
+        // After the data, which references go in it: how many, then each its handle and where.
+        static final int MARK = 1, DATA = 3, SAFEPOINT = 4, CALL = 6;
         long[] w;
         int at;
         long next() { return w[at++]; }
@@ -194,13 +316,19 @@ public final class Glue extends JVMCIServiceLocator {
             byte[] data = bytesOf(dataSize);
             List<Site> all = new ArrayList<>();
             List<DataPatch> dataPatches = new ArrayList<>();
+            for (int i = 0, n = (int) next(); i < n; i++) {
+                VMConstant c = (VMConstant) handles.get((int) next());
+                dataPatches.add(new DataPatch((int) next(), new ConstantReference(c)));
+            }
             for (int i = 0; i < sites; i++) {
                 int kind = (int) next(), pc = (int) next();
                 switch (kind) {
                     case MARK: all.add(new Mark(pc, (int) next())); break;
-                    case FOREIGN: {
-                        long target = next();
-                        all.add(new Call(new HotSpotForeignCallTarget(target), pc, 4, true, null));
+                    // The method, by its handle, and whether the call goes straight to it.
+                    case CALL: {
+                        HotSpotResolvedJavaMethod callee = method(next());
+                        boolean direct = next() != 0;
+                        all.add(new Call(callee, pc, 4, direct, debugInfo()));
                         break;
                     }
                     case DATA: {
@@ -210,10 +338,11 @@ public final class Glue extends JVMCIServiceLocator {
                         break;
                     }
                     case SAFEPOINT: all.add(new Infopoint(pc, debugInfo(), InfopointReason.SAFEPOINT)); break;
-                    case HANDLER: all.add(new ExceptionHandler(pc, (int) next())); break;
                     default: throw new IllegalStateException("no site of kind " + kind);
                 }
             }
+            // HotSpot takes them by where they are, and a mark before what it is of.
+            all.sort(java.util.Comparator.comparingInt(site -> site.pcOffset));
             HotSpotResolvedJavaMethod m = method(0);
             String dump = System.getProperty("stogir.dump");
             if (dump != null) {
@@ -229,6 +358,25 @@ public final class Glue extends JVMCIServiceLocator {
                 rescue < 0 ? null : StackSlot.get(kindOf(JavaKind.Long), rescue, false), m, request.getEntryBCI(), request.getId(),
                 request.getJvmciEnv(), false);
             runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
+        }
+
+        /**
+         * Installs code that is no method's (its size and it, then where in it the VM may be
+         * called from, or -1), whose frame is its caller's frame register and return address
+         * and holds no reference. Where it is.
+         */
+        public long stub(long[] made) {
+            w = made;
+            at = 0;
+            int size = (int) next(), pc = (int) next();
+            byte[] code = bytesOf(size);
+            Site[] sites = pc < 0 ? new Site[0] : new Site[] {new Infopoint(pc, new DebugInfo(null), InfopointReason.SAFEPOINT)};
+            if (pc >= 0) ((Infopoint) sites[0]).debugInfo.setReferenceMap(new HotSpotReferenceMap(new Location[0], new Location[0], new int[0], 8));
+            // HotSpot asks for a slot to save a pc in of any code with a map; a stub is never deoptimized.
+            HotSpotCompiledCode c = new HotSpotCompiledCode("stogir stub", code, size, sites, new Assumptions.Assumption[0],
+                new ResolvedJavaMethod[0], new HotSpotCompiledCode.Comment[0], new byte[0], 16, new DataPatch[0], false, 16,
+                StackSlot.get(kindOf(JavaKind.Long), 0, false));
+            return runtime.getHostJVMCIBackend().getCodeCache().installCode(null, c, null, null, true).getStart();
         }
 
         byte[] bytesOf(int n) {
@@ -247,6 +395,8 @@ public final class Glue extends JVMCIServiceLocator {
             BytecodeFrame frame = null;
             for (int f = 0; f < frames; f++) {
                 HotSpotResolvedJavaMethod m = method(next());
+                // During a call: what the call takes is off the stack, and it is not done again.
+                boolean during = next() != 0;
                 int bci = (int) next(), locals = (int) next(), stack = (int) next();
                 JavaValue[] values = new JavaValue[locals + stack];
                 JavaKind[] kinds = new JavaKind[locals + stack];
@@ -254,7 +404,7 @@ public final class Glue extends JVMCIServiceLocator {
                     kinds[i] = JavaKind.values()[(int) next()];
                     values[i] = value(kinds[i]);
                 }
-                frame = new BytecodeFrame(frame, m, bci, false, false, values, kinds, locals, stack, 0);
+                frame = new BytecodeFrame(frame, m, bci, false, during, values, kinds, locals, stack, 0);
             }
             int refs = (int) next();
             Location[] objects = new Location[refs];

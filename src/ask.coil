@@ -5,14 +5,15 @@
 (import "coil.arraylist" :use [ArrayList])
 (import "jvm.jni" :as jni)
 
-(defstruct Asker [(env jni/Env) (request u64) (ask u64) (bytes u64) (named u64)])
+(defstruct Asker [(env jni/Env) (request u64) (ask u64) (bytes u64) (named u64) (stub u64)])
 
 (defn asker [(env jni/Env) (request u64)] (-> Asker)
   (let [c (jni/class-of env request)]
     (Asker :env env :request request
            :ask (jni/method-id env c "ask" "(IJJ)J")
            :bytes (jni/method-id env c "bytes" "(IJ)[B")
-           :named (jni/method-id env c "named" "(I[B)J"))))
+           :named (jni/method-id env c "named" "(I[B)J")
+           :stub (jni/method-id env c "stub" "([J)J"))))
 
 ;;; As the glue numbers them.
 (const ENTRY-BCI 1)
@@ -28,6 +29,18 @@
 (const ARRAY-BASE 11)
 (const ARRAY-SCALE 12)
 (const LEFT 13)
+(const CONSTANT-OBJECT 14)
+(const FIELD-AT 15)
+(const FIELD-FACT 16)
+(const FIELD-VALUE 17)
+(const CALLEE-AT 18)
+(const CALLEE-FACT 19)
+(const TYPE-AT 20)
+(const TYPE-FACT 21)
+(const TYPE-ARRAY 22)
+(const PRIMITIVE-ARRAY 23)
+(const HANDLER-FACT 24)
+(const METHOD-FACT 25)
 (const CODE 1)
 (const SIGNATURE 2)
 (const NAME 3)
@@ -55,3 +68,9 @@
     (when (= v NONE) (panic "the VM has nothing of the name {}" name))
     v))
 (defn say [(a (ptr Asker)) (text String)] (-> void) (named a PRINT text) (do))
+;;; Code that is no method's, installed (Glue.java, Request.stub): where it is.
+(defn stub! [(a (ptr Asker)) (words (slice u64))] (-> u64)
+  (let [array (jni/long-array (.env a) words)
+        r (jni/call-long (.env a) (.request a) (.stub a) [array])]
+    (jni/forget! (.env a) array)
+    (p/cast u64 r)))

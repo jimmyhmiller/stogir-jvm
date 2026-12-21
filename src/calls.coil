@@ -1,0 +1,84 @@
+;;; Calls of Java methods, as compiled code does them: straight to a method that is known,
+;;; or by the class of the receiver, through an inline cache that HotSpot keeps.
+(module jvm.calls)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "jvm.a64" :as a64)
+(import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
+(import "jvm.link" :as link)
+(import "jvm.build" :use [Build Stop JAVA STATIC SPECIAL VIRTUAL INTERFACE NOTHING code-of decline! type-of tracked! give! take! peek op1! word!
+                          not-null! trap! stop! live-at])
+
+;;; Every register but those HotSpot keeps: Java code saves none for what calls it.
+(defn all-lost [] (-> u64) (| (: 0x47FFFFFF u64) (: 0xFFFFFFFF00000000 u64)))
+
+;;; What follows the call itself in its code, which HotSpot looks for: a nop, with room in
+;;; it for where the call's map is. And before a call by class, which class the callee is
+;;; to see: none yet.
+(const AFTER 12)
+(const CACHE 12)
+
+;;; Where argument `i` of `arguments` goes, or none if there is no register left for it:
+;;; the ints from x1, then x0; the floating ones from v0.
+(defn register-of [(arguments (slice u8)) (i i64)] (-> u32)
+  (let [(mut ints) 0 (mut floats) 0
+        floating (floating? (get arguments i))]
+    (for [k (range 0 i)] (if (floating? (get arguments k)) (set! floats (+ floats 1)) (set! ints (+ ints 1))))
+    (if floating
+        (if (< floats 8) (cast u32 (+ 32 floats)) (cir/none))
+        (if (< ints 8) (cast u32 (% (+ ints 1) 8)) (cir/none)))))
+(defn floating? [(k u8)] (-> bool) (or (= (cast i64 k) bc/FLOAT) (= (cast i64 k) bc/DOUBLE)))
+(defn fits? [(arguments (slice u8))] (-> bool)
+  (let [(mut ok) true]
+    (for [i (range 0 (len arguments))] (when (= (register-of arguments i) (cir/none)) (set! ok false)))
+    ok))
+
+;;; invokevirtual, invokespecial, invokestatic and invokeinterface. Whether the code goes on.
+(defn call! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
+  (let [callee (link/callee-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)]
+    (cond (not (.known callee)) (do (trap! b at (.unresolved-trap (.vm b))) false)
+          (.hidden callee) (do (decline! b "calls of method handles are not compiled yet") false)
+          :else (known-call! b at op callee))))
+
+(defn known-call! [(b (ptr Build)) (at i64) (op i64) (callee link/Callee)] (-> bool)
+  (let [heap (malloc-allocator)
+        static (= op 184)
+        (mut s) (link/signature (.asker b) (.handle callee) (not static))
+        arguments (slice (.arguments s))
+        n (len arguments)
+        how (cond static STATIC (or (= op 183) (.bound callee)) SPECIAL (= op 185) INTERFACE :else VIRTUAL)
+        by-class (or (= how VIRTUAL) (= how INTERFACE))
+        (mut values) (ArrayList::new [u32] heap)
+        (mut registers) (ArrayList::new [u32] heap)
+        (mut code) (ArrayList::new [u8] heap)
+        fits (fits? arguments)]
+    (when (not fits) (decline! b "a call with more arguments than go in registers"))
+    (when (not static) (not-null! b at (peek b (- n 1) bc/OBJECT)))
+    (for [i (range 0 n)]
+      (let [k (cast i64 (get arguments i))]
+        (push! (mut values) (word! b k (peek b (- n (+ i 1)) k)))
+        (push! (mut registers) (register-of arguments i))))
+    (for [i (range 0 n)] (take! b (cast i64 (get arguments (- n (+ i 1))))))
+    (when (and fits (not (.nothing callee)))
+      (when by-class (a64/parts! (mut code) (: 9 u32) (cast u64 (.no-klass (.vm b))) 3))
+      (a64/bl! (mut code))
+      (a64/nop! (mut code))
+      (a64/word! (mut code) (: 0xF280001F u32))                    ; movk xzr, #0, for HotSpot to write in
+      (a64/word! (mut code) (: 0xF280001F u32))
+      (let [(mut live) (live-at b at)
+            k (.result s)
+            v (stop! b (Stop :bci at :kind JAVA :clobbers (all-lost) :sees false :callee (.handle callee) :how how
+                             :result (cond (= k bc/VOID) cop/T-VOID (= k bc/INT) cop/T-I64 :else (type-of k))
+                             :register (cond (= k bc/VOID) NOTHING (floating? (cast u8 k)) (: 32 u32) :else (: 0 u32)))
+                     (slice live) (slice code) (slice values) (slice registers))]
+        (when (!= k bc/VOID)
+          (give! b k (cond (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (tracked! b v) :else v)))
+        (free! (mut live))))
+    (free! (mut (.arguments s)))
+    (free! (mut values))
+    (free! (mut registers))
+    (free! (mut code))
+    fits))

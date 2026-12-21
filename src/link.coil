@@ -1,0 +1,80 @@
+;;; What an instruction names by an entry of the constant pool: a field, a method, a type.
+;;; HotSpot answers for each only once the program itself has got that far, its class ready;
+;;; for the rest `known` is false, and the interpreter goes there first.
+(module jvm.link)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
+
+;;; A signature: the kinds of the arguments, the first a receiver if there is one; what it
+;;; returns (bc/VOID for nothing); and how a narrow int it returns is made one: Z, B, C or
+;;; S, or 0.
+(defstruct Signature [(arguments (ArrayList u8)) (result i64) (narrow u8)])
+
+(defn kind-of-letter [(c u8)] (-> i64)
+  (let [x (cast i64 c)]
+    (cond (or (= x 73) (= x 90) (= x 66) (= x 67) (= x 83)) bc/INT   ; I Z B C S
+          (= x 74) bc/LONG (= x 70) bc/FLOAT (= x 68) bc/DOUBLE (= x 86) bc/VOID
+          (or (= x 76) (= x 91)) bc/OBJECT
+          :else (panic "no kind is written {}" x))))
+
+(defn signature [(a (ptr ask/Asker)) (method i64) (receiver bool)] (-> Signature)
+  (let [(mut s) (ask/bytes a ask/SIGNATURE method)
+        (mut arguments) (ArrayList::new [u8] (malloc-allocator))
+        (mut i) 1]
+    (when receiver (push! (mut arguments) (cast u8 bc/OBJECT)))
+    (while (!= (cast i64 (get s i)) 41)                            ; )
+      (push! (mut arguments) (cast u8 (kind-of-letter (get s i))))
+      ; Past what the letter begins.
+      (while (= (cast i64 (get s i)) 91) (set! i (+ i 1)))         ; [
+      (if (= (cast i64 (get s i)) 76)
+          (while (!= (cast i64 (get s i)) 59) (set! i (+ i 1)))      ; L...;
+          (do))
+      (set! i (+ i 1)))
+    (let [r (get s (+ i 1))
+          x (cast i64 r)]
+      (free! (mut s))
+      (Signature :arguments arguments :result (kind-of-letter r)
+                 :narrow (if (or (= x 90) (= x 66) (= x 67) (= x 83)) r (: 0 u8))))))
+
+;;; A field. `kind` is JavaKind's, so 0 to 3 are boolean, byte, short and char; `owner` the
+;;; class as a reference, which has the static ones; `value` what a static final one is
+;;; for good, as `constant` says: 0 not known, 1 a number, 2 null, 3 a reference.
+(defstruct Field [(known bool) (handle i64) (offset i64) (kind i64) (volatile bool) (final bool) (owner i64) (constant i64) (value i64)])
+
+(defn field-at [(a (ptr ask/Asker)) (method i64) (entry i64) (op i64)] (-> Field)
+  (let [h (ask/ask a ask/FIELD-AT method (+ (* entry 256) op))]
+    (if (< h 0)
+        (Field :known false :handle h :offset 0 :kind 0 :volatile false :final false :owner -1 :constant 0 :value 0)
+        (let [constant (if (= op bc/GETSTATIC) (ask/ask a ask/FIELD-FACT h 5) 0)]
+          (Field :known true :handle h :offset (ask/ask a ask/FIELD-FACT h 0) :kind (ask/ask a ask/FIELD-FACT h 1)
+                 :volatile (= (ask/ask a ask/FIELD-FACT h 2) 1) :final (= (ask/ask a ask/FIELD-FACT h 3) 1)
+                 :owner (if (<= op 179) (ask/ask a ask/FIELD-FACT h 4) -1)
+                 :constant constant
+                 :value (if (or (= constant 1) (= constant 3)) (ask/ask a ask/FIELD-VALUE h 0) 0))))))
+
+;;; A method that is called. `bound`: whatever the receiver, this one runs. `hidden`: it
+;;; takes something the bytecode does not show. `nothing`: it is Object's constructor.
+(defstruct Callee [(known bool) (handle i64) (bound bool) (hidden bool) (nothing bool)])
+
+(defn callee-at [(a (ptr ask/Asker)) (method i64) (entry i64) (op i64)] (-> Callee)
+  (let [h (ask/ask a ask/CALLEE-AT method (+ (* entry 256) op))]
+    (if (< h 0)
+        (Callee :known false :handle h :bound false :hidden false :nothing false)
+        (Callee :known true :handle h :bound (= (ask/ask a ask/CALLEE-FACT h 0) 1) :hidden (= (ask/ask a ask/CALLEE-FACT h 1) 1)
+                :nothing (= (ask/ask a ask/CALLEE-FACT h 2) 1)))))
+
+;;; A type. `size` is that of an object `new` makes at once, or 0; `check` where in a
+;;; class that extends it, this one is found; `leaf` that none does.
+(defstruct Type [(known bool) (handle i64) (klass i64) (size i64) (check i64) (leaf bool)])
+
+(defn type-of-handle [(a (ptr ask/Asker)) (h i64)] (-> Type)
+  (if (< h 0)
+      (Type :known false :handle h :klass 0 :size 0 :check 0 :leaf false)
+      (Type :known true :handle h :klass (ask/ask a ask/TYPE-FACT h 0) :size (ask/ask a ask/TYPE-FACT h 1)
+            :check (ask/ask a ask/TYPE-FACT h 2) :leaf (= (ask/ask a ask/TYPE-FACT h 3) 1))))
+(defn type-at [(a (ptr ask/Asker)) (method i64) (entry i64) (op i64)] (-> Type)
+  (type-of-handle a (ask/ask a ask/TYPE-AT method (+ (* entry 256) op))))
+(defn array-of [(a (ptr ask/Asker)) (t Type)] (-> Type) (type-of-handle a (ask/ask a ask/TYPE-ARRAY (.handle t) 0)))
+(defn primitive-array [(a (ptr ask/Asker)) (kind i64)] (-> Type) (type-of-handle a (ask/ask a ask/PRIMITIVE-ARRAY kind 0)))

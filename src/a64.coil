@@ -1,0 +1,98 @@
+;;; The few AArch64 instructions the client writes itself: what HotSpot patches, jumps to
+;;; or finds by its shape, and the stubs between compiled code and the VM. Each adds one
+;;; instruction (`address!` four) to the bytes given.
+(module jvm.a64)
+(import "coil.arraylist" :use [ArrayList])
+
+(const SP (: 31 u32))
+(const ZR (: 31 u32))
+(const FP (: 29 u32))
+(const LR (: 30 u32))
+(const HEAP-BASE (: 27 u32))     ; as HotSpot has them
+(const THREAD (: 28 u32))
+
+(defn word! [(out (mut (ArrayList u8))) (w u32)] (-> void)
+  (for [k (range 0 4)] (push! (mut out) (cast u8 (& (>> w (cast u32 (* 8 k))) (: 0xff u32))))))
+
+(defn word-at [(code (ptr (ArrayList u8))) (at i64)] (-> u32)
+  (let [(mut w) (: 0 u32)]
+    (for [k (range 0 4)] (set! w (| w (<< (cast u32 (get code (+ at k))) (cast u32 (* 8 k))))))
+    w))
+(defn set-word! [(code (mut (ArrayList u8))) (at i64) (w u32)] (-> void)
+  (for [k (range 0 4)] (set! (mut code) (+ at k) (cast u8 (& (>> w (cast u32 (* 8 k))) (: 0xff u32))))))
+
+(defn nop! [(out (mut (ArrayList u8)))] (-> void) (word! (mut out) (: 0xD503201F u32)))
+(defn align! [(out (mut (ArrayList u8))) (n i64)] (-> void)
+  (while (!= (% (len out) n) 0) (nop! (mut out))))
+(defn brk! [(out (mut (ArrayList u8)))] (-> void) (word! (mut out) (: 0xD4200000 u32)))
+(defn br! [(out (mut (ArrayList u8))) (r u32)] (-> void) (word! (mut out) (| (: 0xD61F0000 u32) (<< r 5))))
+(defn blr! [(out (mut (ArrayList u8))) (r u32)] (-> void) (word! (mut out) (| (: 0xD63F0000 u32) (<< r 5))))
+(defn ret! [(out (mut (ArrayList u8)))] (-> void) (word! (mut out) (: 0xD65F03C0 u32)))
+;;; A call that HotSpot, or whoever places the code, fills in.
+(defn bl! [(out (mut (ArrayList u8)))] (-> void) (word! (mut out) (: 0x94000000 u32)))
+
+(defn mov! [(out (mut (ArrayList u8))) (d u32) (s u32)] (-> void)
+  (word! (mut out) (| (: 0xAA0003E0 u32) (| (<< s 16) d))))
+(defn mov-sp! [(out (mut (ArrayList u8))) (d u32) (s u32)] (-> void)      ; either is sp
+  (word! (mut out) (| (: 0x91000000 u32) (| (<< s 5) d))))
+
+;;; d = 16 bits at a time, `n` of them, always as many instructions.
+(defn parts! [(out (mut (ArrayList u8))) (d u32) (x u64) (n i64)] (-> void)
+  (for [k (range 0 n)]
+    (let [part (cast u32 (& (>> x (cast u64 (* 16 k))) (: 0xffff u64)))]
+      (word! (mut out) (| (if (= k 0) (: 0xD2800000 u32) (: 0xF2800000 u32)) (| (<< (cast u32 k) 21) (| (<< part 5) d)))))))
+(defn address! [(out (mut (ArrayList u8))) (d u32) (x u64)] (-> void) (parts! (mut out) d x 4))
+
+(defn scaled [(offset i64) (bytes i64)] (-> u32)
+  (when (or (< offset 0) (or (!= (% offset bytes) 0) (>= (/ offset bytes) 4096)))
+    (panic "{} bytes on is not where one instruction loads or stores {} bytes" offset bytes))
+  (<< (cast u32 (/ offset bytes)) 10))
+(defn load! [(out (mut (ArrayList u8))) (t u32) (base u32) (offset i64)] (-> void)
+  (word! (mut out) (| (: 0xF9400000 u32) (| (scaled offset 8) (| (<< base 5) t)))))
+(defn load-w! [(out (mut (ArrayList u8))) (t u32) (base u32) (offset i64)] (-> void)
+  (word! (mut out) (| (: 0xB9400000 u32) (| (scaled offset 4) (| (<< base 5) t)))))
+(defn store! [(out (mut (ArrayList u8))) (t u32) (base u32) (offset i64)] (-> void)
+  (word! (mut out) (| (: 0xF9000000 u32) (| (scaled offset 8) (| (<< base 5) t)))))
+(defn store-w! [(out (mut (ArrayList u8))) (t u32) (base u32) (offset i64)] (-> void)
+  (word! (mut out) (| (: 0xB9000000 u32) (| (scaled offset 4) (| (<< base 5) t)))))
+;;; A word (8 bytes, or 4) from as far on as whoever places the code fills in.
+(defn load-literal [(t u32)] (-> u32) (| (: 0x58000000 u32) t))
+(defn load-literal-w [(t u32)] (-> u32) (| (: 0x18000000 u32) t))
+(defn near-address [(d u32)] (-> u32) (| (: 0x10000000 u32) d))
+
+;;; The frame record: pushed, and the frame register at it; popped.
+(defn enter! [(out (mut (ArrayList u8)))] (-> void)
+  (word! (mut out) (: 0xA9BF7BFD u32))
+  (word! (mut out) (: 0x910003FD u32)))
+(defn leave! [(out (mut (ArrayList u8)))] (-> void) (word! (mut out) (: 0xA8C17BFD u32)))
+
+;;; sp + n, n below 2^24.
+(defn drop! [(out (mut (ArrayList u8))) (n i64)] (-> void)
+  (when (>= n 16777216) (panic "a frame of {} bytes" n))
+  (word! (mut out) (| (: 0x914003FF u32) (<< (cast u32 (/ n 4096)) 10)))
+  (word! (mut out) (| (: 0x910003FF u32) (<< (cast u32 (% n 4096)) 10))))
+
+(defn add! [(out (mut (ArrayList u8))) (d u32) (a u32) (b u32)] (-> void)
+  (word! (mut out) (| (: 0x8B000000 u32) (| (<< b 16) (| (<< a 5) d)))))
+(defn shift-left! [(out (mut (ArrayList u8))) (d u32) (a u32) (n i64)] (-> void)
+  (word! (mut out) (| (: 0xD3400000 u32) (| (<< (cast u32 (% (- 64 n) 64)) 16) (| (<< (cast u32 (- 63 n)) 10) (| (<< a 5) d))))))
+(defn compare! [(out (mut (ArrayList u8))) (a u32) (b u32)] (-> void)
+  (word! (mut out) (| (: 0xEB00001F u32) (| (<< b 16) (<< a 5)))))
+(defn compare-w! [(out (mut (ArrayList u8))) (a u32) (b u32)] (-> void)
+  (word! (mut out) (| (: 0x6B00001F u32) (| (<< b 16) (<< a 5)))))
+
+;;; Branches over the next `n` instructions and one more.
+(defn skip-if-equal! [(out (mut (ArrayList u8))) (n i64)] (-> void)
+  (word! (mut out) (| (: 0x54000000 u32) (<< (cast u32 (+ n 1)) 5))))
+(defn skip-if-zero! [(out (mut (ArrayList u8))) (r u32) (n i64)] (-> void)
+  (word! (mut out) (| (: 0xB4000000 u32) (| (<< (cast u32 (+ n 1)) 5) r))))
+
+;;; The branch at `from`, a b or a bl, to `to`, both by where in the code they are.
+(defn aim! [(code (mut (ArrayList u8))) (from i64) (to i64)] (-> void)
+  (set-word! (mut code) from (| (& (word-at code from) (: 0xFC000000 u32))
+                                (& (cast u32 (& (/ (- to from) 4) 0x3ffffff)) (: 0x03FFFFFF u32)))))
+
+;;; Jump to `to`, with x8.
+(defn go! [(out (mut (ArrayList u8))) (to u64)] (-> void)
+  (address! (mut out) (: 8 u32) to)
+  (br! (mut out) (: 8 u32)))

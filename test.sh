@@ -11,16 +11,17 @@ arguments() {
     case $1 in
         Arrays) echo 1500;;
         Rounds) echo 4000;;
+        Objects) echo 60000;;
     esac
 }
 names=("$@")
-[[ ${#names[@]} -gt 0 ]] || names=(Arrays Kernels Rounds)
+[[ ${#names[@]} -gt 0 ]] || names=(Arrays Kernels Rounds Objects)
 bad=0
 for name in "${names[@]}"; do
     out=$(mktemp -d)
     "$JAVA_HOME/bin/java" -cp build/tests "$name" $(arguments "$name") >"$out/stock" 2>&1 &
     for gc in G1 Serial Parallel; do
-        "$JAVA_HOME/bin/java" "${stogir_options[@]}" "-XX:+Use${gc}GC" -XX:-TieredCompilation \
+        "$JAVA_HOME/bin/java" "${stogir_options[@]}" "-XX:+Use${gc}GC" -Xmx64m -XX:-TieredCompilation \
             -cp "$stogir_classes:build/tests" "$name" $(arguments "$name") >"$out/$gc" 2>&1 &
     done
     wait

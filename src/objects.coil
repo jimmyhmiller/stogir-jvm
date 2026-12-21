@@ -1,0 +1,506 @@
+;;; Java's objects in CIR: arrays, fields, what a collector is told of references stored,
+;;; allocation, and which class an object is of.
+(module jvm.objects)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
+(import "jvm.link" :as link)
+(import "jvm.build" :use [Build code-of decline! tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
+
+;;; ---- references ----------------------------------------------------------------------
+
+;;; The reference `offset` past `p`, as HotSpot keeps them in the heap: compressed, or not.
+(defn reference! [(b (ptr Build)) (p u32) (offset i64) (group u32) (volatile bool)] (-> u32)
+  (let [f (.f b)
+        shift (.oop-shift (.vm b))
+        base (.oop-base (.vm b))
+        bytes (if (< shift 0) 8 4)
+        kept (if volatile
+                 (cir/op1! f cop/OP-ATOMIC-LOAD cop/T-I64 (cir/addi! f p offset) 0 bytes)
+                 (certified! b (cir/load-mem! f cop/T-I64 p offset bytes false) group bytes READS))]
+    (tracked! b (if (< shift 0) kept (widened! b kept shift base)))))
+
+;;; What a compressed word stands for: 0 is null, whatever the base.
+(defn widened! [(b (ptr Build)) (narrow u32) (shift i64) (base i64)] (-> u32)
+  (let [f (.f b)
+        wide (if (= shift 0) narrow (cir/op2! f cop/OP-SHL cop/T-I64 narrow (long! b shift) 0 0))]
+    (if (= base 0)
+        wide
+        (cir/op3! f cop/OP-SELECT cop/T-I64 (icmp! b cir/P-NE narrow (long! b 0))
+                  (cir/op2! f cop/OP-ADD cop/T-I64 wide (long! b base) 0 0) (long! b 0) 0 0))))
+
+(defn narrowed! [(b (ptr Build)) (v u32) (shift i64) (base i64)] (-> u32)
+  (let [f (.f b)
+        off (if (= base 0)
+                v
+                (cir/op3! f cop/OP-SELECT cop/T-I64 (icmp! b cir/P-NE v (long! b 0))
+                          (cir/op2! f cop/OP-SUB cop/T-I64 v (long! b base) 0 0) (long! b 0) 0 0))]
+    (if (= shift 0) off (cir/op2! f cop/OP-LSHR cop/T-I64 off (long! b shift) 0 0))))
+
+;;; `v` stored `offset` past `p`, and the collector told, by the card of `card`: the
+;;; object's beginning, or for an element of an array where that is.
+(defn store-reference! [(b (ptr Build)) (p u32) (offset i64) (v u32) (card u32) (group u32) (volatile bool)] (-> void)
+  (let [f (.f b)
+        shift (.oop-shift (.vm b))
+        bytes (if (< shift 0) 8 4)
+        null (null? b v)]
+    (when (.regions (.vm b)) (note-old! b p offset group))
+    (let [kept (if (or null (< shift 0)) v (narrowed! b v shift (.oop-base (.vm b))))]
+      (if volatile
+          (cir/op2! f cop/OP-ATOMIC-STORE cop/T-VOID (cir/addi! f p offset) kept 0 bytes)
+          (certified! b (cir/store-mem! f p kept offset bytes) group bytes WRITES)))
+    (when (not null)
+      (if (.regions (.vm b)) (note-stored! b (cir/addi! f p offset) v card) (cir/store-mem! f (card! b card) (long! b 0) 0 1)))
+    (do)))
+
+(defn null? [(b (ptr Build)) (v u32)] (-> bool)
+  (let [x (cir/val (.f b) (cir/resolve (.f b) v))]
+    (and (= (cast i64 (.op x)) cop/OP-CONST) (= (.imm x) 0))))
+
+;;; The card of address `p`.
+(defn card! [(b (ptr Build)) (p u32)] (-> u32)
+  (cir/op2! (.f b) cop/OP-ADD cop/T-I64 (cir/op2! (.f b) cop/OP-LSHR cop/T-I64 p (long! b (.card-shift (.vm b))) 0 0)
+            (long! b (.cards (.vm b))) 0 0))
+
+;;; While G1 marks, a reference about to be written over is put in the thread's queue.
+(defn note-old! [(b (ptr Build)) (p u32) (offset i64) (group u32)] (-> void)
+  (let [f (.f b)
+        vm (.vm b)
+        on (cir/new-block! f)
+        idle (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 (thread! b) (.marking vm) 1 false) (long! b 0))
+        marking (cir/new-block! f)]
+    (cir/mark-cold! f marking)
+    (cir/condbr! f idle on marking)
+    (cir/set-block! f marking)
+    (let [shift (.oop-shift vm)
+          kept (cir/load-mem! f cop/T-I64 p offset (if (< shift 0) 8 4) false)
+          old (if (< shift 0) kept (widened! b kept shift (.oop-base vm)))
+          some (cir/new-block! f)]
+      (cir/condbr! f (icmp! b cir/P-NE kept (long! b 0)) some on)
+      (cir/set-block! f some)
+      (queue! b old (.marked-index vm) (.marked-buffer vm) (.note-old vm) on)
+      (cir/set-block! f on))))
+
+;;; After reference `v` was stored at `p`: G1 wants the card of any but one in the same
+;;; region or null, or on a card that is young or noted already, in the thread's queue.
+(defn note-stored! [(b (ptr Build)) (p u32) (v u32) (at u32)] (-> void)
+  (let [f (.f b)
+        vm (.vm b)
+        on (cir/new-block! f)
+        across (cir/new-block! f)
+        some (cir/new-block! f)
+        old (cir/new-block! f)
+        clean (cir/new-block! f)
+        apart (cir/op2! f cop/OP-LSHR cop/T-I64 (cir/op2! f cop/OP-XOR cop/T-I64 p v 0 0) (long! b (.region-shift vm)) 0 0)]
+    (cir/condbr! f (icmp! b cir/P-EQ apart (long! b 0)) on across)
+    (cir/set-block! f across)
+    (cir/condbr! f (icmp! b cir/P-EQ v (long! b 0)) on some)
+    (cir/set-block! f some)
+    (let [card (card! b at)]
+      (cir/condbr! f (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 card 0 1 false) (long! b (.young vm))) on old)
+      (cir/mark-cold! f old)
+      (cir/set-block! f old)
+      (cir/op0! f cop/OP-FENCE cop/T-VOID 0 0)
+      (cir/condbr! f (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 card 0 1 false) (long! b 0)) on clean)
+      (cir/mark-cold! f clean)
+      (cir/set-block! f clean)
+      (cir/store-mem! f card (long! b 0) 0 1)
+      (queue! b card (.dirty-index vm) (.dirty-buffer vm) (.note-card vm) on)
+      (cir/set-block! f on))))
+
+;;; `x` in one of the thread's queues, which fills from its end, or if it is full given to
+;;; the VM's `full`, which needs no map: no collector runs in it. On to `on`.
+(defn queue! [(b (ptr Build)) (x u32) (index i64) (buffer i64) (full u64) (on u32)] (-> void)
+  (let [f (.f b)
+        thread (thread! b)
+        left (cir/load-mem! f cop/T-I64 thread index 8 false)
+        room (cir/new-block! f)
+        none (cir/new-block! f)]
+    (cir/condbr! f (icmp! b cir/P-NE left (long! b 0)) room none)
+    (cir/set-block! f room)
+    (let [next (cir/addi! f left -8)]
+      (cir/store-mem! f thread next index 8)
+      (cir/store-mem! f (cir/op2! f cop/OP-ADD cop/T-I64 (cir/load-mem! f cop/T-I64 thread buffer 8 false) next 0 0) x 0 8)
+      (cir/br! f on))
+    (cir/mark-cold! f none)
+    (cir/set-block! f none)
+    (let [heap (malloc-allocator)
+          (mut args) (ArrayList::new [u32] heap)
+          (mut flags) (ArrayList::new [u32] heap)
+          (mut types) (ArrayList::new [u8] heap)]
+      (push! (mut args) thread)
+      (push! (mut args) x)
+      (push! (mut flags) (: 0 u32))
+      (push! (mut flags) (: 0 u32))
+      (cir/call! f (cir/none) (long! b (p/cast i64 full)) (p/cast (ptr (ArrayList u32)) (mut args))
+                 (p/cast (ptr (ArrayList u32)) (mut flags)) (p/cast (ptr (ArrayList u8)) (mut types)) false)
+      (free! (mut args))
+      (free! (mut flags))
+      (free! (mut types)))
+    (cir/br! f on)))
+
+;;; ---- arrays ------------------------------------------------------------------------
+
+(defn length! [(b (ptr Build)) (a u32)] (-> u32)
+  (op1! b cop/OP-TRUNC cop/T-I32
+        (certified! b (cir/load-mem! (.f b) cop/T-I64 a (.length-offset (.vm b)) 4 true) LENGTHS 4 (| READS (| KEPT THERE))) 0))
+
+;;; Element `p` of an array of kind `e`, `bytes` of it, read.
+(defn element-load! [(b (ptr Build)) (ty i64) (p u32) (bytes i64) (signed bool) (e i64)] (-> u32)
+  (certified! b (cir/load-mem! (.f b) ty p 0 bytes signed) (elements e) bytes READS))
+
+;;; The element kind of an array opcode, as JavaKind numbers them.
+(defn element [(op i64) (first i64)] (-> i64)
+  (let [i (- op first)]
+    (cond (= i 0) bc/INT (= i 1) bc/LONG (= i 2) bc/FLOAT (= i 3) bc/DOUBLE (= i 4) bc/OBJECT (= i 5) 1 (= i 6) 3 :else 2)))
+
+;;; Where element `index` of `array` is, once the index is known to be in it. Checks the
+;;; array is there and the index in it, the operands still on the stack.
+(defn element-at! [(b (ptr Build)) (at i64) (array u32) (index u32) (e i64)] (-> u32)
+  (not-null! b at array)
+  ; In words, as loops count: a word that is no index is a negative int, which is a
+  ; number above any length.
+  (let [wide (op1! b cop/OP-SEXT cop/T-I64 index 32)]
+    (check! b at (icmp! b cir/P-ULT wide (op1! b cop/OP-SEXT cop/T-I64 (length! b array) 32)) (.range-trap (.vm b)))
+    (cir/op2! (.f b) cop/OP-PTRADD cop/T-I64 array wide (get (.scales (.vm b)) e) (get (.bases (.vm b)) e))))
+
+(defn array-load! [(b (ptr Build)) (at i64) (op i64)] (-> void)
+  (let [e (element op bc/IALOAD)
+        index (peek b 0 bc/INT)
+        array (peek b 1 bc/OBJECT)
+        f (.f b)
+        p (element-at! b at array index e)]
+    (take! b bc/INT)
+    (take! b bc/OBJECT)
+    (cond (= e bc/INT) (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p 4 true e) 0))
+          (= e bc/LONG) (give! b bc/LONG (element-load! b cop/T-I64 p 8 false e))
+          (= e bc/FLOAT) (give! b bc/FLOAT (element-load! b cop/T-F32 p 4 false e))
+          (= e bc/DOUBLE) (give! b bc/DOUBLE (element-load! b cop/T-F64 p 8 false e))
+          (= e bc/OBJECT) (give! b bc/OBJECT (reference! b p 0 (elements e) false))
+          :else (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p (if (= e 1) 1 2) (!= e 3) e) 0)))))
+
+(defn array-store! [(b (ptr Build)) (at i64) (op i64)] (-> void)
+  (let [e (element op bc/IASTORE)
+        kind (cond (= e bc/LONG) bc/LONG (= e bc/FLOAT) bc/FLOAT (= e bc/DOUBLE) bc/DOUBLE (= e bc/OBJECT) bc/OBJECT :else bc/INT)]
+    (if (= e bc/OBJECT)
+        (store-element! b at)
+        (let [v (peek b 0 kind)
+              index (peek b 1 bc/INT)
+              array (peek b 2 bc/OBJECT)
+              f (.f b)
+              p (element-at! b at array index e)]
+          (take! b kind)
+          (take! b bc/INT)
+          (take! b bc/OBJECT)
+          (cond (= kind bc/INT)
+                  (do (when (and (= e 1) (not (zero-or-one? b at)))
+                        (decline! b "bastore of what may be neither 0 nor 1, to what may be a boolean array"))
+                      (let [bytes (cond (= e bc/INT) 4 (= e 1) 1 :else 2)]
+                        (certified! b (cir/store-mem! f p (op1! b cop/OP-SEXT cop/T-I64 v 32) 0 bytes) (elements e) bytes WRITES)))
+                (= kind bc/LONG) (certified! b (cir/store-mem! f p v 0 8) (elements e) 8 WRITES)
+                (= kind bc/FLOAT) (certified! b (cir/store-mem! f p v 0 4) (elements e) 4 WRITES)
+                :else (certified! b (cir/store-mem! f p v 0 8) (elements e) 8 WRITES))
+          (do)))))
+
+;;; Whether the instruction before `at` pushed 0 or 1: bastore of that stores the same,
+;;; whether the array is of bytes or booleans, of which only the lowest bit is kept.
+(defn zero-or-one? [(b (ptr Build)) (at i64)] (-> bool)
+  (let [c (code-of b) (mut i) 0 (mut before) -1]
+    (while (< i at) (do (set! before i) (set! i (bc/next-at c i))))
+    (and (>= before 0) (not (get (.leaders b) at)) (or (= (bc/u1 c before) 3) (= (bc/u1 c before) 4)))))
+
+;;; aastore: of an object that is of the class the array is for, which the interpreter
+;;; says if it is not.
+(defn store-element! [(b (ptr Build)) (at i64)] (-> void)
+  (let [f (.f b)
+        v (peek b 0 bc/OBJECT)
+        index (peek b 1 bc/INT)
+        array (peek b 2 bc/OBJECT)
+        p (element-at! b at array index bc/OBJECT)]
+    (when (not (null? b v))
+      (let [on (cir/new-block! f)
+            some (cir/new-block! f)]
+        (cir/condbr! f (icmp! b cir/P-EQ v (long! b 0)) on some)
+        (cir/set-block! f some)
+        (let [wanted (certified! b (cir/load-mem! f cop/T-I64 (klass! b array) (.element-klass (.vm b)) 8 false) KLASSES 8 (| READS KEPT))
+              ok (extends! b (klass! b v) wanted (cir/none))]
+          (check! b at ok (.store-trap (.vm b))))
+        (cir/br! f on)
+        (cir/set-block! f on)))
+    (take! b bc/OBJECT)
+    (take! b bc/INT)
+    (take! b bc/OBJECT)
+    (store-reference! b p 0 v p (elements bc/OBJECT) false)))
+
+;;; ---- fields --------------------------------------------------------------------------
+
+;;; What field `x` is read as, and how many bytes it is.
+(defn field-kind [(x link/Field)] (-> i64) (if (< (.kind x) bc/INT) bc/INT (.kind x)))
+(defn field-bytes [(x link/Field)] (-> i64)
+  (let [k (.kind x)] (cond (< k 2) 1 (< k 4) 2 (or (= k bc/INT) (= k bc/FLOAT)) 4 :else 8)))
+
+;;; getstatic and getfield, putstatic and putfield, of a field that is known. Whether the
+;;; code goes on after it.
+(defn field! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
+  (let [x (link/field-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)]
+    (if (not (.known x))
+        (do (trap! b at (.unresolved-trap (.vm b))) false)
+        (do (cond (= op bc/GETSTATIC) (if (= (.constant x) 0)
+                                          (give! b (field-kind x) (field-load! b x (object! b (.owner x))))
+                                          (give! b (field-kind x) (known-value! b x)))
+                  (= op 179) (let [v (take! b (field-kind x))] (field-store! b x (object! b (.owner x)) v))
+                  (= op 180) (do (not-null! b at (peek b 0 bc/OBJECT))
+                                 (let [o (take! b bc/OBJECT)] (give! b (field-kind x) (field-load! b x o))))
+                  :else (do (not-null! b at (peek b 1 bc/OBJECT))
+                            (let [v (take! b (field-kind x)) o (take! b bc/OBJECT)] (field-store! b x o v))))
+            true))))
+
+;;; A static final field's value, which stays.
+(defn known-value! [(b (ptr Build)) (x link/Field)] (-> u32)
+  (let [k (field-kind x) v (.value x)]
+    (cond (= k bc/INT) (int! b v)
+          (= k bc/LONG) (long! b v)
+          (= k bc/FLOAT) (float-bits! b (& (p/cast u64 v) (: 0xffffffff u64)))
+          (= k bc/DOUBLE) (double-bits! b (p/cast u64 v))
+          (= (.constant x) 2) (long! b 0)
+          :else (object! b v))))
+
+(defn field-load! [(b (ptr Build)) (x link/Field) (o u32)] (-> u32)
+  (let [f (.f b)
+        k (field-kind x)
+        bytes (field-bytes x)
+        group (field-group (.handle x))
+        signed (or (= (.kind x) 1) (= (.kind x) 2))
+        ty (if (= k bc/FLOAT) cop/T-F32 (if (= k bc/DOUBLE) cop/T-F64 cop/T-I64))]
+    (cond (= k bc/OBJECT) (reference! b o (.offset x) group (.volatile x))
+          (.volatile x)
+            (let [w (cir/op1! f cop/OP-ATOMIC-LOAD cop/T-I64 (cir/addi! f o (.offset x)) 0 bytes)]
+              (cond (= k bc/LONG) w
+                    (= k bc/DOUBLE) (op1! b cop/OP-BITCAST cop/T-F64 w 0)
+                    (= k bc/FLOAT) (op1! b cop/OP-BITCAST cop/T-F32 w 0)
+                    :else (op1! b cop/OP-TRUNC cop/T-I32 (if signed (op1! b cop/OP-SEXT cop/T-I64 w (* 8 bytes)) w) 0)))
+          :else
+            (let [v (certified! b (cir/load-mem! f ty o (.offset x) bytes signed) group bytes READS)]
+              (if (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) v)))))
+
+(defn field-store! [(b (ptr Build)) (x link/Field) (o u32) (v u32)] (-> void)
+  (let [f (.f b)
+        k (field-kind x)
+        bytes (field-bytes x)
+        group (field-group (.handle x))]
+    (when (.final x) (set! (.final-written b) true))
+    (if (= k bc/OBJECT)
+        (store-reference! b o (.offset x) v o group (.volatile x))
+        ; Of a boolean the lowest bit is stored, as the interpreter does.
+        (let [w (cond (= k bc/INT) (let [i (word! b bc/INT v)] (if (= (.kind x) 0) (cir/op2! f cop/OP-AND cop/T-I64 i (long! b 1) 0 0) i))
+                      (and (.volatile x) (or (= k bc/FLOAT) (= k bc/DOUBLE))) (op1! b cop/OP-BITCAST cop/T-I64 v 0)
+                      :else v)]
+          (if (.volatile x)
+              (cir/op2! f cop/OP-ATOMIC-STORE cop/T-VOID (cir/addi! f o (.offset x)) w 0 bytes)
+              (certified! b (cir/store-mem! f o w (.offset x) bytes) group bytes WRITES))
+          (do)))))
+
+;;; ---- allocation ----------------------------------------------------------------------
+
+;;; What is stored before this is seen before any reference to it that is stored after.
+(defn publish! [(b (ptr Build))] (-> void) (cir/op0! (.f b) cop/OP-FENCE cop/T-VOID 5 0) (do))
+
+;;; `bytes` of the thread's own piece of the heap, if `fits` and they are there, and an
+;;; object of class `t` begun in them; else one the VM makes, by `entry` and `values`. The
+;;; block the first way goes on in is left open for the rest of the object, which `rest!`
+;;; writes; `done!` joins them.
+(defstruct Making [(object u32) (join u32) (var u32)])
+
+(defn begin-object! [(b (ptr Build)) (at i64) (t link/Type) (bytes u32) (fits u32) (entry u64) (values (slice u32))] (-> Making)
+  (let [f (.f b)
+        vm (.vm b)
+        made (cir/new-var! f cop/T-I64)
+        join (cir/new-block! f)
+        other (cir/new-block! f)
+        near (cir/new-block! f)
+        begun (cir/new-block! f)]
+    (cir/mark-cold! f other)
+    (cir/condbr! f fits near other)
+    (cir/set-block! f near)
+    (let [thread (thread! b)
+          top (cir/load-mem! f cop/T-I64 thread (.room vm) 8 false)
+          after (cir/op2! f cop/OP-ADD cop/T-I64 top bytes 0 0)]
+      (cir/condbr! f (icmp! b cir/P-ULE after (cir/load-mem! f cop/T-I64 thread (.room-end vm) 8 false)) begun other)
+      (cir/set-block! f other)
+      (cir/def-var! f made (vm-call! b at entry values))
+      (cir/br! f join)
+      (cir/set-block! f begun)
+      (cir/store-mem! f thread after (.room vm) 8)
+      (cir/store-mem! f top (long! b (.header vm)) 0 8)
+      (if (< (.klass-shift vm) 0)
+          (cir/store-mem! f top (long! b (.klass t)) (.klass-offset vm) 8)
+          (cir/store-mem! f top (long! b (>> (- (.klass t) (.klass-base vm)) (.klass-shift vm))) (.klass-offset vm) 4))
+      (tracked! b top)
+      (Making :object top :join join :var made))))
+
+(defn done! [(b (ptr Build)) (m Making)] (-> u32)
+  (publish! b)
+  (cir/def-var! (.f b) (.var m) (.object m))
+  (cir/br! (.f b) (.join m))
+  (cir/set-block! (.f b) (.join m))
+  (tracked! b (cir/use-var! (.f b) (.var m))))
+
+;;; new. Whether the code goes on.
+(defn new! [(b (ptr Build)) (at i64)] (-> bool)
+  (let [t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) bc/NEW)]
+    (if (or (not (.known t)) (= (.size t) 0))
+        (do (trap! b at (.unresolved-trap (.vm b))) false)
+        (let [f (.f b)
+              klass [(long! b (.klass t))]
+              m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)
+              first (+ (.klass-offset (.vm b)) (if (< (.klass-shift (.vm b)) 0) 8 4))]
+          ; The fields, zero: a half word that is left over, then whole ones.
+          (when (!= (% first 8) 0) (cir/store-mem! f (.object m) (long! b 0) first 4))
+          (let [from (* 8 (/ (+ first 7) 8))]
+            (when (> (.size t) from)
+              (cir/op1! f cop/OP-MEMZERO cop/T-VOID (cir/addi! f (.object m) from) (- (.size t) from) 0)))
+          (give! b bc/OBJECT (done! b m))
+          true))))
+
+;;; An array longer than this, or whose length is negative, the VM makes.
+(const LONGEST 65536)
+
+;;; An array of class `t`, its elements of kind `e`, as long as the int on the stack says.
+(defn new-array! [(b (ptr Build)) (at i64) (t link/Type) (e i64)] (-> void)
+  (let [f (.f b)
+        vm (.vm b)
+        n (word! b bc/INT (peek b 0 bc/INT))
+        base (get (.bases vm) e)
+        scale (get (.scales vm) e)
+        values [(long! b (.klass t)) n]
+        bytes (cir/op2! f cop/OP-AND cop/T-I64 (cir/op2! f cop/OP-PTRADD cop/T-I64 (long! b (+ base 7)) n scale 0) (long! b -8) 0 0)
+        m (begin-object! b at t bytes (icmp! b cir/P-ULE n (long! b LONGEST)) (.new-array vm) values)]
+    (cir/store-mem! f (.object m) n (.length-offset vm) 4)
+    (cir/op3! f cop/OP-MEMSETV cop/T-VOID (cir/addi! f (.object m) base) (long! b 0)
+              (cir/op2! f cop/OP-SUB cop/T-I64 bytes (long! b base) 0 0) 0 0)
+    (take! b bc/INT)
+    (give! b bc/OBJECT (done! b m))))
+
+;;; newarray and anewarray. Whether the code goes on.
+(defn array! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
+  (if (= op 188)
+      ; boolean char float double byte short int long, from 4
+      (let [k (get [0 3 5 7 1 2 4 6] (- (bc/u1 (code-of b) (+ at 1)) 4))]
+        (new-array! b at (link/primitive-array (.asker b) k) k)
+        true)
+      (let [t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)]
+        (if (.known t)
+            (do (new-array! b at (link/array-of (.asker b) t) bc/OBJECT) true)
+            (do (trap! b at (.unresolved-trap (.vm b))) false)))))
+
+;;; multianewarray: the VM's, with the lengths in the frame.
+(defn arrays! [(b (ptr Build)) (at i64)] (-> bool)
+  (let [f (.f b)
+        t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) bc/MULTIANEWARRAY)
+        n (bc/u1 (code-of b) (+ at 3))]
+    (if (not (.known t))
+        (do (trap! b at (.unresolved-trap (.vm b))) false)
+        (let [lengths (cir/alloca! f (* 4 n) 8)]
+          (for [i (range 0 n)] (cir/store-mem! f lengths (word! b bc/INT (peek b (- n (+ i 1)) bc/INT)) (* 4 i) 4))
+          (let [values [(long! b (.klass t)) (long! b n) lengths]
+                v (vm-call! b at (.new-arrays (.vm b)) values)]
+            (for [_ (range 0 n)] (take! b bc/INT))
+            (give! b bc/OBJECT v)
+            true)))))
+
+;;; ---- classes ---------------------------------------------------------------------------
+
+;;; The class of object `o`, which is not null.
+(defn klass! [(b (ptr Build)) (o u32)] (-> u32)
+  (let [f (.f b)
+        vm (.vm b)
+        shift (.klass-shift vm)
+        bytes (if (< shift 0) 8 4)
+        kept (certified! b (cir/load-mem! f cop/T-I64 o (.klass-offset vm) bytes false) KLASSES bytes (| READS (| KEPT THERE)))]
+    (if (< shift 0)
+        kept
+        (let [wide (if (= shift 0) kept (cir/op2! f cop/OP-SHL cop/T-I64 kept (long! b shift) 0 0))]
+          (if (= (.klass-base vm) 0) wide (cir/op2! f cop/OP-ADD cop/T-I64 wide (long! b (.klass-base vm)) 0 0))))))
+
+;;; Whether class `k` is class `of` or extends it, 0 or 1. `check` is where in `k` it would
+;;; be found: its place among the classes `k` extends, or where one of the others was last.
+;;; None: read from `of`.
+(defn extends! [(b (ptr Build)) (k u32) (of u32) (check u32)] (-> u32)
+  (let [f (.f b)
+        vm (.vm b)
+        cache (.super-cache vm)
+        r (cir/new-var! f cop/T-I64)
+        join (cir/new-block! f)
+        differs (cir/new-block! f)
+        elsewhere (cir/new-block! f)
+        search (cir/new-block! f)
+        head (cir/new-block! f)
+        look (cir/new-block! f)
+        next (cir/new-block! f)
+        found (cir/new-block! f)
+        i (cir/new-var! f cop/T-I64)
+        yes (long! b 1)
+        no (long! b 0)]
+    (cir/def-var! f r yes)
+    (cir/condbr! f (icmp! b cir/P-EQ k of) join differs)
+    (cir/set-block! f differs)
+    (let [where (if (= check (cir/none)) (check-offset! b of) check)
+          at (cir/load-mem! f cop/T-I64 (cir/op2! f cop/OP-ADD cop/T-I64 k where 0 0) 0 8 false)]
+      (cir/condbr! f (icmp! b cir/P-EQ at of) join elsewhere)
+      (cir/set-block! f elsewhere)
+      (cir/def-var! f r no)
+      (cir/condbr! f (icmp! b cir/P-EQ where (long! b cache)) search join))
+    ; Interfaces, and what is too deep: all that `k` extends of those, one by one.
+    (cir/set-block! f search)
+    (let [all (cir/load-mem! f cop/T-I64 k (.supers vm) 8 false)
+          n (cir/load-mem! f cop/T-I64 all (.supers-length vm) 4 true)]
+      (cir/def-var! f i (long! b 0))
+      (cir/br! f head)
+      (cir/set-block! f head)
+      (cir/condbr! f (icmp! b cir/P-SLT (cir/use-var! f i) n) look join)
+      (cir/set-block! f look)
+      (let [one (cir/load-mem! f cop/T-I64 (cir/op2! f cop/OP-PTRADD cop/T-I64 all (cir/use-var! f i) 8 0) (.supers-data vm) 8 false)]
+        (cir/condbr! f (icmp! b cir/P-EQ one of) found next)
+        (cir/set-block! f next)
+        (cir/def-var! f i (cir/addi! f (cir/use-var! f i) 1))
+        (cir/br! f head)
+        (cir/set-block! f found)
+        (cir/store-mem! f k of cache 8)
+        (cir/def-var! f r yes)
+        (cir/br! f join)))
+    (cir/set-block! f join)
+    (cir/use-var! f r)))
+
+(defn check-offset! [(b (ptr Build)) (of u32)] (-> u32)
+  (cir/load-mem! (.f b) cop/T-I64 of (.check-offset (.vm b)) 4 false))
+
+;;; Whether object `o`, not null, is a `t`.
+(defn is! [(b (ptr Build)) (o u32) (t link/Type)] (-> u32)
+  (let [k (klass! b o) of (long! b (.klass t))]
+    (if (.leaf t) (icmp! b cir/P-EQ k of) (extends! b k of (long! b (.check t))))))
+
+;;; checkcast (192) and instanceof (193). Whether the code goes on.
+(defn cast! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
+  (let [f (.f b)
+        t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)
+        o (peek b 0 bc/OBJECT)
+        on (cir/new-block! f)
+        some (cir/new-block! f)
+        r (cir/new-var! f cop/T-I64)]
+    (cir/def-var! f r (long! b 0))
+    (cir/condbr! f (icmp! b cir/P-EQ o (long! b 0)) on some)
+    (cir/set-block! f some)
+    (if (not (.known t))
+        (trap! b at (.unresolved-trap (.vm b)))
+        (let [ok (is! b o t)]
+          (if (= op 192) (check! b at ok (.cast-trap (.vm b))) (cir/def-var! f r ok))
+          (cir/br! f on)))
+    (cir/set-block! f on)
+    (when (= op 193)
+      (take! b bc/OBJECT)
+      (give! b bc/INT (as-int! b (cir/use-var! f r))))
+    true))
