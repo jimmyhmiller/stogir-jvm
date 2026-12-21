@@ -67,7 +67,7 @@
 (defstruct Vm
   [(polling-page i64) (disarmed i64) (barrier u64) (deopt u64) (deopt-thrown u64) (bang i64)
    (exception i64) (exception-pc i64) (unwind u64) (klass-offset i64) (klass-shift i64) (klass-base i64) (miss u64)
-   (unverified i64) (static i64) (special i64) (virtual i64) (interface i64)
+   (unverified i64) (loop-entry i64) (static i64) (special i64) (virtual i64) (interface i64)
    (verified i64) (frame-complete i64) (barrier-patch i64) (poll i64) (exceptions i64) (deopt-entry i64)])
 
 (defn vm-of [(a (ptr ask/Asker)) (made stubs/Stubs)] (-> Vm)
@@ -89,6 +89,7 @@
         :klass-base (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_klass_base")
         :miss (p/cast u64 (ask/needed a ask/FIELD "CompilerToVM::Data::SharedRuntime_ic_miss_stub"))
         :unverified (ask/needed a ask/CONSTANT "CodeInstaller::UNVERIFIED_ENTRY")
+        :loop-entry (ask/needed a ask/CONSTANT "CodeInstaller::OSR_ENTRY")
         :static (ask/needed a ask/CONSTANT "CodeInstaller::INVOKESTATIC")
         :special (ask/needed a ask/CONSTANT "CodeInstaller::INVOKESPECIAL")
         :virtual (ask/needed a ask/CONSTANT "CodeInstaller::INVOKEVIRTUAL")
@@ -146,6 +147,11 @@
               :dirty-buffer (of-regions a regions "dirty_card_queue_buffer_offset")
               :note-old (if regions (function a "JVMCIRuntime::write_barrier_pre") (: 0 u64))
               :note-card (if regions (function a "JVMCIRuntime::write_barrier_post") (: 0 u64))
+              :lock (function a "JVMCIRuntime::monitorenter") :unlock (function a "JVMCIRuntime::monitorexit")
+              :locks-held (ask/needed a ask/FIELD "JavaThread::_held_monitor_count")
+              :page (ask/needed a ask/FIELD "CompilerToVM::Data::vm_page_size")
+              :stack-locks (= (ask/needed a ask/FLAG "LockingMode") 1)
+              :unhook (function a "SharedRuntime::OSR_migration_end")
               :vm-call (.vm-call made) :new-instance (function a "JVMCIRuntime::new_instance")
               :new-array (function a "JVMCIRuntime::new_array") :new-arrays (function a "JVMCIRuntime::new_multi_array")
               :no-klass (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_non_oop_bits")
@@ -164,6 +170,7 @@
                   :code (bc/Bytecode :bytes (ask/bytes a ask/CODE 0) :locals (ask/ask a ask/MAX-LOCALS 0 0) :stack (ask/ask a ask/MAX-STACK 0 0))
                   :arguments (.arguments s) :result (.result s) :narrow (.narrow s) :static static
                   :constructor (= (ask/ask a ask/METHOD-FACT 0 0) 1)
+                  :locked (if (= (ask/ask a ask/SYNCHRONIZED 0 0) 0) 0 (if static 2 1)) :holder (ask/ask a ask/METHOD-FACT 0 1)
                   :constants (ArrayList::new [build/Constant] heap) :handlers (ArrayList::new [build/Handler] heap))]
     (for [k (range 0 (ask/ask a ask/HANDLERS 0 0))]
       (push! (mut (.handlers m)) (build/Handler :start (ask/ask a ask/HANDLER-FACT 0 (* 4 k)) :end (ask/ask a ask/HANDLER-FACT 0 (+ (* 4 k) 1))
@@ -192,9 +199,7 @@
 
 ;;; What there is about the method, or the VM, that is not compiled yet; empty if nothing.
 (defn unready [(a (ptr ask/Asker))] (-> String)
-  (cond (!= (ask/ask a ask/ENTRY-BCI 0 0) -1) "entering a loop (OSR) is not compiled yet"
-        (!= (ask/ask a ask/SYNCHRONIZED 0 0) 0) "synchronized methods are not compiled yet"
-        (and (!= (ask/needed a ask/FLAG "UseG1GC") 1)
+  (cond (and (!= (ask/needed a ask/FLAG "UseG1GC") 1)
              (and (!= (ask/needed a ask/FLAG "UseSerialGC") 1) (!= (ask/needed a ask/FLAG "UseParallelGC") 1)))
           "what this collector wants of compiled code is not known"
         :else ""))
@@ -234,7 +239,7 @@
 ;;; Code made by Stogir from what it compiled, with HotSpot's own around it, as the glue
 ;;; reads it (Request.install). The data section has the barrier's guard first, then from
 ;;; 8 on the references the code uses.
-(defn result [(b (ptr build/Build)) (vm Vm) (out (ptr machine/Compiled)) (table (ptr maps/Table)) (c (ptr Compiler))] (-> (ArrayList u64))
+(defn result [(b (ptr build/Build)) (vm Vm) (out (ptr machine/Compiled)) (table (ptr maps/Table)) (c (ptr Compiler)) (loop bool)] (-> (ArrayList u64))
   (let [heap (malloc-allocator)
         (mut code) (ArrayList::new [u8] heap)
         (mut sites) (ArrayList::new [u64] heap)
@@ -242,10 +247,11 @@
         (mut count) 0
         (mut barrier) -1
         frame (frame-of out)
-        virtual (not (.static (.method b)))]
+        virtual (and (not loop) (not (.static (.method b))))]
     (when (>= frame (.bang vm)) (panic "a frame of {} bytes is more than the stack bang covers" frame))
     ; The front. Callers that went by a class come in here, to see that it is this one.
     (site! (mut sites) (mut count) MARK 0 (.unverified vm))
+    (when loop (site! (mut sites) (mut count) MARK 0 (.loop-entry vm)))
     (when virtual (verify! (mut code) vm))
     ; The verified entry, which HotSpot overwrites with a jump; the stack bang.
     (let [entry (len code)]
@@ -279,7 +285,7 @@
         (a64/align! (mut code) 8)
         (site! (mut sites) (mut count) MARK (len code) (.exceptions vm))
         (for [at leaves] (a64/aim! (mut code) at (len code)))
-        (if (= (len (.handlers (.method b))) 0)
+        (if (not (build/catches? b))
             (do (a64/drop! (mut code) (- frame 16))
                 (a64/leave! (mut code))
                 (a64/go! (mut code) (.unwind vm)))
@@ -420,12 +426,18 @@
                 k (cast i64 (.kind slot))]
             (push! (mut sites) (cast u64 (if (= k bc/HALF) bc/ILLEGAL k)))
             (if (.shown slot)
-                (let [place (get (.places table) (+ (cast i64 (.place s)) shown))]
-                  (set! shown (+ shown 1))
-                  (cond (.framed place) (do (push! (mut sites) 3) (push! (mut sites) (p/cast u64 (+ (.frame table) (.value place)))))
-                        (.register place) (do (push! (mut sites) 2) (push! (mut sites) (cast u64 (jvmci-register (.value place)))))
-                        :else (do (push! (mut sites) 1) (push! (mut sites) (p/cast u64 (.value place))))))
+                (do (place! (mut sites) table (get (.places table) (+ (cast i64 (.place s)) shown)))
+                    (set! shown (+ shown 1)))
                 (do (push! (mut sites) 0) (push! (mut sites) 0)))))
+        ; The locks held: the object of each, and where its header is.
+        (push! (mut sites) (cast u64 (.held poll)))
+        (for [_ (range 0 (.held poll))]
+          (let [owner (get (.places table) (+ (cast i64 (.place s)) shown))
+                place (get (.places table) (+ (cast i64 (.place s)) (+ shown 1)))]
+            (place! (mut sites) table owner)
+            (when (not (.framed place)) (panic "where a lock keeps the header of its object is not in the frame"))
+            (push! (mut sites) (p/cast u64 (+ (.frame table) (.value place))))
+            (set! shown (+ shown 2))))
         ; The references, wherever the maps have them.
         (push! (mut sites) (cast u64 (.roots s)))
         (for [r (range (cast i64 (.root s)) (+ (cast i64 (.root s)) (cast i64 (.roots s))))]
@@ -441,6 +453,12 @@
           (when (and (>= rescue 0) (!= rescue offset)) (panic "the frame object for the pc is in two places"))
           (set! rescue offset))))
     rescue))
+
+;;; Where a value is, as the glue reads it (Request.value).
+(defn place! [(sites (mut (ArrayList u64))) (table (ptr maps/Table)) (at maps/Place)] (-> void)
+  (cond (.framed at) (do (push! (mut sites) 3) (push! (mut sites) (p/cast u64 (+ (.frame table) (.value at)))))
+        (.register at) (do (push! (mut sites) 2) (push! (mut sites) (cast u64 (jvmci-register (.value at)))))
+        :else (do (push! (mut sites) 1) (push! (mut sites) (p/cast u64 (.value at))))))
 
 ;;; A register as JVMCI numbers them on AArch64 (AArch64.java): x0..x30, then zr and sp,
 ;;; then v0..v31. Stogir has x0..x30 and v0..v31 from 32.
@@ -478,34 +496,66 @@
         (do (ask/named a ask/DECLINE why) 0)
         (do (when (= (.unwind (.stubs c)) (: 0 u64)) (set! (.stubs c) (stubs/stubs! a)))
             (let [(mut m) (method-of a)
+                  bci (ask/ask a ask/ENTRY-BCI 0 0)
                   vm (vm-of a (.stubs c))
-                  maker (.maker c)
+                  what (compile-vm a vm (.stubs c))
                   (mut func) (cir/Func::new)
                   f (p/cast (ptr cir/Func) (mut func))
-                  maps (code/mapping! maker f 2)
-                  tests (code/tests! maker f)
-                  (mut b) (compile/build f maps tests (mut m) (compile-vm a vm (.stubs c)) a maker (field c names) (.leave c))]
-              (compile/begin! (mut b))
-              (barrier! (mut b) vm (.here c))
-              (let [made (compile/body! (mut b))
-                    r (if (not made)
-                          (do (ask/named a ask/DECLINE (.reason b)) 0)
-                          (do (show! f)
-                              (cir/finish! f)
-                              (cir-rounds/lower! tests)
-                              ; Two references that meet are one that has to be found as well.
-                              (cir-maps/params! maps)
-                              (show! f)
-                              (let [out (code/compile! maker f 2)
-                                    (mut table) (code/table! maker f out)
-                                    (mut words) (result (mut b) vm out (mut table) c)
-                                    array (jni/long-array (.env a) (slice words))]
-                                (maps/free-table! (mut table))
-                                (free! (mut words))
-                                array)))]
-                (free! (mut (.bases (.vm b))))
-                (free! (mut (.scales (.vm b))))
-                (compile/free-build! (mut b))
-                (cir/func-free! f)
-                (free-method! (mut m))
-                r))))))
+                  (mut b) (build! c a f (mut m) what)
+                  made (if (= bci -1)
+                           (do (compile/begin! (mut b))
+                               (barrier! (mut b) vm (.here c))
+                               (compile/body! (mut b)))
+                           (from-loop! c a (mut b) vm bci))
+                  r (if (not made)
+                        (do (ask/named a ask/DECLINE (.reason b)) 0)
+                        (finish! c a (mut b) vm (!= bci -1)))]
+              (free! (mut (.bases (.vm b))))
+              (free! (mut (.scales (.vm b))))
+              (compile/free-build! (mut b))
+              (cir/func-free! f)
+              (free-method! (mut m))
+              r)))))
+
+(defn build! [(c (ptr Compiler)) (a (ptr ask/Asker)) (f (ptr cir/Func)) (m (ptr build/Method)) (what build/Vm)] (-> build/Build)
+  (compile/build f (code/mapping! (.maker c) f 2) (code/tests! (.maker c) f) m what a (.maker c) (field c names) (.leave c)))
+
+;;; Code that takes over from the interpreter at `bci`. Of what kinds the locals are there,
+;;; building the method from its beginning says.
+(defn from-loop! [(c (ptr Compiler)) (a (ptr ask/Asker)) (b (ptr build/Build)) (vm Vm) (bci i64)] (-> bool)
+  (compile/begin! b)
+  (if (not (compile/body! b))
+      false
+      (if (= (get (.blocks b) bci) (cir/none))
+          (do (build/decline! b "the loop is not reached from where the method begins") false)
+          (let [n (build/width b)
+                held (get (.helds b) bci)
+                (mut entered) (ArrayList::new [u8] (malloc-allocator))]
+            (for [i (range 0 n)] (push! (mut entered) (get (.entered b) (+ (* bci n) i))))
+            (if (!= (get (.depths b) bci) 0)
+                (do (build/decline! b "the stack is not empty where a loop is entered") false)
+                (let [f (.f b) m (.method b) what (.vm b)]
+                  (compile/free-build! b)
+                  (p/store! b (build! c a f m what))
+                  (let [from (compile/begin-at! b)]
+                    (barrier! b vm (.here c))
+                    (let [made (compile/body-at! b bci from (slice entered) held)]
+                      (free! (mut entered))
+                      made))))))))
+
+(defn finish! [(c (ptr Compiler)) (a (ptr ask/Asker)) (b (ptr build/Build)) (vm Vm) (loop bool)] (-> u64)
+  (let [f (.f b)
+        maps (.maps b)]
+    (show! f)
+    (cir/finish! f)
+    (cir-rounds/lower! (.tests b))
+    ; Two references that meet are one that has to be found as well.
+    (cir-maps/params! maps)
+    (show! f)
+    (let [out (code/compile! (.maker c) f 2)
+          (mut table) (code/table! (.maker c) f out)
+          (mut words) (result b vm out (mut table) c loop)
+          array (jni/long-array (.env a) (slice words))]
+      (maps/free-table! (mut table))
+      (free! (mut words))
+      array)))

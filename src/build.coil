@@ -26,6 +26,8 @@
    (narrow u8)              ; Z, B, C or S, or 0
    (static bool)
    (constructor bool)
+   (locked i64)             ; of a synchronized one: 1 for its receiver, 2 for its class; or 0
+   (holder i64)             ; that class, by its handle
    (constants (ArrayList Constant))
    (handlers (ArrayList Handler))])
 
@@ -45,7 +47,7 @@
 ;;; A call HotSpot has control in: the call, which instruction the interpreter goes on at,
 ;;; and from where in `slots` the kind of each local and place on the stack is. Of a call
 ;;; of a Java method also which (its handle), and how (STATIC ...).
-(defstruct Poll [(call u32) (bci i64) (first i64) (locals i64) (stack i64) (kind i64) (callee i64) (how i64)])
+(defstruct Poll [(call u32) (bci i64) (first i64) (locals i64) (stack i64) (held i64) (kind i64) (callee i64) (how i64)])
 
 ;;; What there is at the end of such a call's code: a poll, which faults at its last
 ;;; instruction; a call of a stub, which returns to its end, or for a trap does not; or a
@@ -84,6 +86,9 @@
    (regions bool) (cards i64) (card-shift i64) (region-shift i64) (young i64)
    (marking i64) (marked-index i64) (marked-buffer i64) (dirty-index i64) (dirty-buffer i64)
    (note-old u64) (note-card u64)
+   (lock u64) (unlock u64) (locks-held i64) (page i64)       ; and where the thread counts its locks
+   (stack-locks bool)                ; that it locks as `lock!` does
+   (unhook u64)                      ; what is told that a running method's locals were taken over
    ; What a call of the VM goes through (stubs.coil), and what it calls.
    (vm-call u64) (new-instance u64) (new-array u64) (new-arrays u64)
    (no-klass i64)                    ; an inline cache's class before it has one
@@ -92,6 +97,10 @@
 ;;; A block to write: an edge from `from` to `to` (go!), or if `from` is -2 the outer head
 ;;; of the loop at `to`.
 (defstruct Unwritten [(block u32) (from i64) (to i64)])
+
+;;; A lock the method holds, as HotSpot has them: the variable that has the object, and the
+;;; frame object for what was in its header.
+(defstruct Lock [(owner u32) (place u32)])
 
 (defstruct Build
   [(f (ptr cir/Func))
@@ -106,6 +115,9 @@
    (objects (ArrayList i64))       ; the references in those words, by their handles
    (receiver u32)                  ; the receiver, which is not null; none if there is none
    (final-written bool)            ; whether a final field was stored
+   (locks (ArrayList Lock))        ; the first `held` of them are held now
+   (held i64)
+   (helds (ArrayList i64))         ; by bci, how many are as the block is entered
    (leaders (ArrayList bool))
    (blocks (ArrayList u32))        ; by bci, the block that begins there; none if not yet reached
    (entered (ArrayList u8))        ; by bci, the kinds of the slots as the block is entered
@@ -131,6 +143,9 @@
 
 (defn words [(b (ptr Build))] (-> i64) (/ (+ (locals b) 63) 64))
 
+;;; Whether an exception may be for something here: a handler, or a lock to let go.
+(defn catches? [(b (ptr Build))] (-> bool)
+  (or (> (len (.handlers (.method b))) 0) (or (> (len (.locks b)) 0) (!= (.locked (.method b)) 0))))
 (defn declined? [(b (ptr Build))] (-> bool) (> (len (.reason b)) 0))
 
 (defn decline! [(b (ptr Build)) (why String)] (-> void) (when (not (declined? b)) (set! (.reason b) why)))
@@ -267,6 +282,21 @@
     (cir/set-block! f yes)
     no))
 
+;;; A call of `entry` in the VM, which needs no map: no collector runs in it.
+(defn leaf-call! [(b (ptr Build)) (entry u64) (values (slice u32))] (-> void)
+  (let [heap (malloc-allocator)
+        (mut args) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        (mut types) (ArrayList::new [u8] heap)]
+    (for [v values]
+      (push! (mut args) v)
+      (push! (mut flags) (: 0 u32)))
+    (cir/call! (.f b) (cir/none) (long! b (p/cast i64 entry)) (p/cast (ptr (ArrayList u32)) (mut args))
+               (p/cast (ptr (ArrayList u32)) (mut flags)) (p/cast (ptr (ArrayList u8)) (mut types)) false)
+    (free! (mut args))
+    (free! (mut flags))
+    (free! (mut types))))
+
 ;;; The thread that runs the code, for something in it. Read each time: after a call it
 ;;; may be another.
 (defn thread! [(b (ptr Build))] (-> u32) (cir/op0! (.f b) cop/OP-HELD cop/T-I64 (cast i64 a64/THREAD) 0))
@@ -341,13 +371,18 @@
                 (push! (field b slots) (Slot :kind (cast u8 k) :shown true)))
           (or whole (and want (= k bc/HALF))) (push! (field b slots) (Slot :kind (cast u8 bc/HALF) :shown false))
           :else (push! (field b slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false)))))
+    (for [k (range 0 (.held b))]
+      (push! (mut args) (cir/use-var! f (.owner (get (.locks b) k))))
+      (push! (mut args) (.place (get (.locks b) k)))
+      (push! (mut flags) (cast u32 cir/AF-SHOWN))
+      (push! (mut flags) (cast u32 cir/AF-SHOWN)))
     ; The frame object HotSpot keeps a pc in, so it stays in the frame.
     (push! (mut args) (.rescue b))
     (push! (mut flags) (cast u32 cir/AF-SHOWN))
     (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (.register s) (.clobbers s) code (.result s))]
       (when (.sees s) (cir/shim-sees! f call))
       (cir-maps/site! (.maps b) call)
-      (push! (field b polls) (Poll :call call :bci bci :first first :locals (locals b) :stack (depth b) :kind (.kind s)
+      (push! (field b polls) (Poll :call call :bci bci :first first :locals (locals b) :stack (depth b) :held (.held b) :kind (.kind s)
                                    :callee (.callee s) :how (.how s)))
       (free! (mut args))
       (free! (mut flags))

@@ -23,8 +23,9 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.calls" :as calls)
+(import "jvm.locks" :as locks)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build Method Vm Slot Poll Unwritten NOTHING constant-at code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [Build value-kind? Lock catches? leaf-call! words wanted? Method Vm Slot Poll Unwritten NOTHING constant-at code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -142,9 +143,11 @@
   (when (= (get (.blocks b) bci) (cir/none))
     (set! (field b blocks) bci (cir/new-block! (.f b)))
     (set! (field b depths) bci (depth b))
+    (set! (field b helds) bci (.held b))
     (for [i (range 0 (width b))] (set! (field b entered) (+ (* bci (width b)) i) (get (.slots (.kinds b)) i)))
     (push! (field b work) bci))
   (when (!= (get (.depths b) bci) (depth b)) (panic "the stack is {} deep at {} one way and {} another" (depth b) bci (get (.depths b) bci)))
+  (when (!= (get (.helds b) bci) (.held b)) (decline! b "locks are held one way to an instruction and not another"))
   (get (.blocks b) bci))
 
 ;;; How many rounds a loop with no other in it goes between polls: as many as C2 strip
@@ -240,6 +243,8 @@
 
 (defn return! [(b (ptr Build)) (kind i64)] (-> void)
   (let [f (.f b)]
+    (when (!= (.locked (.method b)) 0) (locks/unlock! b))
+    (when (!= (.held b) 0) (decline! b "a method returns with a lock held"))
     ; What a constructor stored in final fields is seen by whoever sees the object.
     (when (and (.constructor (.method b)) (.final-written b)) (objects/publish! b))
     (if (= kind bc/VOID)
@@ -327,6 +332,8 @@
       (= op bc/MULTIANEWARRAY) (set! on (objects/arrays! b at))
       (= op 191) (do (throw! b at) (set! on false))
       (or (= op 192) (= op 193)) (set! on (objects/cast! b at op))
+      (= op 194) (do (not-null! b at (peek b 0 bc/OBJECT)) (locks/lock! b (bc/next-at c at) (take! b bc/OBJECT)))
+      (= op 195) (do (take! b bc/OBJECT) (locks/unlock! b))
       (= op bc/WIDE)
         (let [op2 (bc/u1 c (+ at 1)) i (bc/u2 c (+ at 2))]
           (cond (= op2 bc/IINC) (store! b i bc/INT (op2! b cop/OP-ADD bc/INT (load b i bc/INT) (int! b (bc/s2 c (+ at 4)))))
@@ -340,14 +347,13 @@
   (cond (= i 0) cir/P-EQ (= i 1) cir/P-NE (= i 2) cir/P-SLT (= i 3) cir/P-SGE (= i 4) cir/P-SGT :else cir/P-SLE))
 
 (defn opcode-reason [(op i64)] (-> String)
-  (cond (or (= op 194) (= op 195)) "monitors are not compiled yet"
-        (= op bc/INVOKEDYNAMIC) "invokedynamic is not compiled yet"
+  (cond (= op bc/INVOKEDYNAMIC) "invokedynamic is not compiled yet"
         :else "an instruction that is not compiled yet"))
 
 ;;; athrow: out of the method, if nothing in it catches anything; what is caught, and what a
 ;;; debugger wants to see, the interpreter throws.
 (defn throw! [(b (ptr Build)) (at i64)] (-> void)
-  (if (> (len (.handlers (.method b))) 0)
+  (if (catches? b)
       (trap! b at (.thrown-trap (.vm b)))
       (let [f (.f b)
             x (peek b 0 bc/OBJECT)
@@ -373,6 +379,7 @@
         (mut at) bci
         (mut on) true]
     (set! (.depth (field b kinds)) (get (.depths b) bci))
+    (set! (.held b) (get (.helds b) bci))
     (for [i (range 0 (width b))] (set! (field (field b kinds) slots) i (get (.entered b) (+ (* bci (width b)) i))))
     (cir/set-block! (.f b) (get (.blocks b) bci))
     (while (and on (not (declined? b)))
@@ -402,6 +409,7 @@
         (mut b) (Build :f f :maps maps :tests tests :method m :vm vm
                        :asker asker :maker maker :data-names names :leave leave :objects (ArrayList::new [i64] heap)
                        :receiver (cir/none) :final-written false
+                       :locks (ArrayList::new [Lock] heap) :held 0 :helds (ArrayList::new [i64] heap)
                        :leaders leaders
                        :blocks (ArrayList::new [u32] heap) :entered (ArrayList::new [u8] heap)
                        :depths (ArrayList::new [i64] heap) :live (ArrayList::new [u64] heap)
@@ -410,7 +418,7 @@
                        :block-at block-at :loops method-loops
                        :rounds (ArrayList::new [rounds/Rounds] heap) :unwritten (ArrayList::new [Unwritten] heap)
                        :rescue (cir/none) :reason "")]
-    (for [_ (range 0 n)] (do (push! (mut (.blocks b)) (cir/none)) (push! (mut (.depths b)) -1)))
+    (for [_ (range 0 n)] (do (push! (mut (.blocks b)) (cir/none)) (push! (mut (.depths b)) -1) (push! (mut (.helds b)) 0)))
     (extend-zeroed! (mut (.entered b)) (* n w))
     (extend-zeroed! (mut (.live b)) (* n (/ (+ (.locals c) 63) 64)))
     (for [_ (range 0 (* w 5))] (push! (mut (.vars b)) (cir/none)))
@@ -453,6 +461,8 @@
 
 (defn free-build! [(b (ptr Build))] (-> void)
   (free! (field b objects))
+  (free! (field b locks))
+  (free! (field b helds))
   (free! (field b leaders))
   (free! (field b blocks))
   (free! (field b entered))
@@ -491,14 +501,58 @@
           (set! slot (+ slot (bc/slots kind))))))
     (set! (.rescue b) (cir/alloca! f 8 8))))
 
-;;; The method's code. Whether it could be compiled: if not, `.reason b` says why.
+;;; The same for code that takes over from the interpreter: where that left the locals.
+(defn begin-at! [(b (ptr Build))] (-> u32)
+  (let [f (.f b)]
+    (cir/reset! f "loop")
+    (cir/set-block! f (cir/new-block! f))
+    (cir/arg! f cop/T-I64 false)
+    (set! (.rescue b) (cir/alloca! f 8 8))
+    (cir/arg! f cop/T-I64 false)))
+
+;;; At `bci`, where a loop begins and the stack is empty, the locals, of the kinds `entered`
+;;; has, and `held` locks: HotSpot copied them, the last first, and is told when they have
+;;; been read.
+(defn take-over! [(b (ptr Build)) (bci i64) (from u32) (entered (slice u8)) (held i64)] (-> void)
+  (let [f (.f b)
+        n (locals b)]
+    (for [i (range 0 n)]
+      (let [k (cast i64 (get entered i))
+            ; A long is where its second half would be.
+            at (* 8 (- (- n i) (if (bc/wide? k) 2 1)))]
+        (when (and (value-kind? k) (wanted? b bci i))
+          (store! b i k (cond (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 (cir/load-mem! f cop/T-I64 from at 4 false) 0)
+                              (= k bc/OBJECT) (tracked! b (cir/load-mem! f cop/T-I64 from at 8 false))
+                              :else (cir/load-mem! f (type-of k) from at (if (= k bc/FLOAT) 4 8) false))))))
+    (for [k (range 0 held)]
+      (let [at (* 8 (+ n (* 2 (- held (+ k 1)))))
+            l (locks/hold! b (tracked! b (cir/load-mem! f cop/T-I64 from (+ at 8) 8 false)))]
+        (cir/store-mem! f (.place l) (cir/load-mem! f cop/T-I64 from at 8 false) 0 8)))
+    (let [values [from]] (leaf-call! b (.unhook (.vm b)) values))))
+
+;;; The method's code, from its beginning: that of a synchronized one takes its lock first.
 (defn body! [(b (ptr Build))] (-> bool)
   (when (not (declined? b))
     (liveness! b)
-    (go! b -1 0)
-    (write-unwritten! b)
-    (while (and (> (len (.work b)) 0) (not (declined? b)))
-      (let [bci (get (.work b) (- (len (.work b)) 1))]
-        (pop! (field b work))
-        (block! b bci))))
+    (when (!= (.locked (.method b)) 0)
+      (locks/lock! b 0 (if (= (.locked (.method b)) 1) (.receiver b) (object! b (.holder (.method b))))))
+    (rest! b 0))
   (not (declined? b)))
+
+;;; The same from `bci`, where it takes over from the interpreter.
+(defn body-at! [(b (ptr Build)) (bci i64) (from u32) (entered (slice u8)) (held i64)] (-> bool)
+  (when (not (declined? b))
+    (liveness! b)
+    (take-over! b bci from entered held)
+    (rest! b bci))
+  (not (declined? b)))
+
+;;; From `bci` on, and all that is reached from there. Of it `.reason b` says why it could
+;;; not be compiled, if so.
+(defn rest! [(b (ptr Build)) (bci i64)] (-> void)
+  (go! b -1 bci)
+  (write-unwritten! b)
+  (while (and (> (len (.work b)) 0) (not (declined? b)))
+    (let [next (get (.work b) (- (len (.work b)) 1))]
+      (pop! (field b work))
+      (block! b next))))

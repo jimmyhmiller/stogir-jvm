@@ -9,7 +9,7 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [Build code-of decline! tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
+(import "jvm.build" :use [Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -113,7 +113,7 @@
       (cir/set-block! f on))))
 
 ;;; `x` in one of the thread's queues, which fills from its end, or if it is full given to
-;;; the VM's `full`, which needs no map: no collector runs in it. On to `on`.
+;;; the VM's `full`. On to `on`.
 (defn queue! [(b (ptr Build)) (x u32) (index i64) (buffer i64) (full u64) (on u32)] (-> void)
   (let [f (.f b)
         thread (thread! b)
@@ -128,19 +128,7 @@
       (cir/br! f on))
     (cir/mark-cold! f none)
     (cir/set-block! f none)
-    (let [heap (malloc-allocator)
-          (mut args) (ArrayList::new [u32] heap)
-          (mut flags) (ArrayList::new [u32] heap)
-          (mut types) (ArrayList::new [u8] heap)]
-      (push! (mut args) thread)
-      (push! (mut args) x)
-      (push! (mut flags) (: 0 u32))
-      (push! (mut flags) (: 0 u32))
-      (cir/call! f (cir/none) (long! b (p/cast i64 full)) (p/cast (ptr (ArrayList u32)) (mut args))
-                 (p/cast (ptr (ArrayList u32)) (mut flags)) (p/cast (ptr (ArrayList u8)) (mut types)) false)
-      (free! (mut args))
-      (free! (mut flags))
-      (free! (mut types)))
+    (let [values [thread x]] (leaf-call! b full values))
     (cir/br! f on)))
 
 ;;; ---- arrays ------------------------------------------------------------------------
@@ -197,14 +185,20 @@
           (take! b bc/INT)
           (take! b bc/OBJECT)
           (cond (= kind bc/INT)
-                  (do (when (and (= e 1) (not (zero-or-one? b at)))
-                        (decline! b "bastore of what may be neither 0 nor 1, to what may be a boolean array"))
-                      (let [bytes (cond (= e bc/INT) 4 (= e 1) 1 :else 2)]
-                        (certified! b (cir/store-mem! f p (op1! b cop/OP-SEXT cop/T-I64 v 32) 0 bytes) (elements e) bytes WRITES)))
+                  (let [bytes (cond (= e bc/INT) 4 (= e 1) 1 :else 2)
+                        x (word! b bc/INT v)
+                        kept (if (and (= e 1) (not (zero-or-one? b at))) (byte-kept! b array x) x)]
+                    (certified! b (cir/store-mem! f p kept 0 bytes) (elements e) bytes WRITES))
                 (= kind bc/LONG) (certified! b (cir/store-mem! f p v 0 8) (elements e) 8 WRITES)
                 (= kind bc/FLOAT) (certified! b (cir/store-mem! f p v 0 4) (elements e) 4 WRITES)
                 :else (certified! b (cir/store-mem! f p v 0 8) (elements e) 8 WRITES))
           (do)))))
+
+;;; Of `x`, stored in an array of bytes or booleans, what is kept: of a boolean the lowest bit.
+(defn byte-kept! [(b (ptr Build)) (array u32) (x u32)] (-> u32)
+  (let [booleans (long! b (.klass (link/primitive-array (.asker b) 0)))]
+    (cir/op3! (.f b) cop/OP-SELECT cop/T-I64 (icmp! b cir/P-EQ (klass! b array) booleans)
+              (cir/op2! (.f b) cop/OP-AND cop/T-I64 x (long! b 1) 0 0) x 0 0)))
 
 ;;; Whether the instruction before `at` pushed 0 or 1: bastore of that stores the same,
 ;;; whether the array is of bytes or booleans, of which only the lowest bit is kept.

@@ -10,6 +10,7 @@ import jdk.vm.ci.code.CompilationRequestResult;
 import jdk.vm.ci.code.DebugInfo;
 import jdk.vm.ci.code.Location;
 import jdk.vm.ci.code.Register;
+import jdk.vm.ci.code.StackLockValue;
 import jdk.vm.ci.code.StackSlot;
 import jdk.vm.ci.code.site.Call;
 import jdk.vm.ci.code.site.ConstantReference;
@@ -250,6 +251,8 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 case METHOD_FACT: switch ((int) b) {
                     case 0: return method(a).isConstructor() ? 1 : 0;
+                    // The class it is of, as a reference.
+                    case 1: return handle(reflection().asJavaClass(method(a).getDeclaringClass()));
                     default: throw new IllegalArgumentException("no fact " + b + " of a method");
                 }
                 default: throw new IllegalArgumentException("no question " + what);
@@ -287,7 +290,8 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 case CONSTANT: v = config.getConstants().get(n); break;
                 case ADDRESS: v = config.getAddresses().get(n); break;
-                case FLAG: v = config.getFlags().containsKey(n) ? config.getFlags().get(n).value : null; break;
+                // Those the VM does not list for a compiler are numbers here, and it is asked for them.
+                case FLAG: v = config.getFlags().containsKey(n) ? config.getFlags().get(n).value : new jdk.vm.ci.hotspot.HotSpotVMConfigAccess(config).getFlag(n, Integer.class, null); break;
                 case DECLINE: reason = n; return 0;
                 case RETRY: reason = n; retry = true; return 0;
                 case PRINT: System.err.println(n); return 0;
@@ -404,7 +408,14 @@ public final class Glue extends JVMCIServiceLocator {
                     kinds[i] = JavaKind.values()[(int) next()];
                     values[i] = value(kinds[i]);
                 }
-                frame = new BytecodeFrame(frame, m, bci, false, during, values, kinds, locals, stack, 0);
+                // The locks it holds: each its object, and where in the frame that object's header is.
+                int held = (int) next();
+                JavaValue[] all = java.util.Arrays.copyOf(values, values.length + held);
+                for (int i = 0; i < held; i++) {
+                    JavaValue owner = value(JavaKind.Object);
+                    all[values.length + i] = new StackLockValue(owner, StackSlot.get(kindOf(JavaKind.Long), (int) next(), false), false);
+                }
+                frame = new BytecodeFrame(frame, m, bci, false, during, all, kinds, locals, stack, held);
             }
             int refs = (int) next();
             Location[] objects = new Location[refs];
