@@ -141,7 +141,7 @@ public final class Glue extends JVMCIServiceLocator {
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
-        static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7;
+        static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7, INTRINSIC = 8;
 
         public long ask(int what, long a, long b) {
             switch (what) {
@@ -193,6 +193,8 @@ public final class Glue extends JVMCIServiceLocator {
                         case 1: return f.getJavaKind().ordinal();
                         case 2: return f.isVolatile() ? 1 : 0;
                         case 3: return f.isFinal() ? 1 : 0;
+                        // Whether it is what a java.lang.ref.Reference refers to.
+                        case 6: return f.getName().equals("referent") && f.getDeclaringClass().getName().equals("Ljava/lang/ref/Reference;") ? 1 : 0;
                         case 4: return handle(reflection().asJavaClass(f.getDeclaringClass()));
                         // Whether its value is known for good: 1 a number, 2 null, 3 an object.
                         case 5: {
@@ -229,6 +231,8 @@ public final class Glue extends JVMCIServiceLocator {
                         return m.isNative() || m.isAbstract() || !m.getDeclaringClass().isLinked() || !m.canBeInlined() ? -1 : m.getCodeSize();
                     }
                     case 4: return method(a).shouldBeInlined() ? 1 : 0;
+                    // The VM's number for it if it is one it knows by name, or 0.
+                    case 5: return method(a).intrinsicId();
                     default: throw new IllegalArgumentException("no fact " + b + " of a method that is called");
                 }
                 // The one method a call of a can go to as classes are now, or -1. When that
@@ -345,6 +349,11 @@ public final class Glue extends JVMCIServiceLocator {
                 case DECLINE: reason = n; return 0;
                 case RETRY: reason = n; retry = true; return 0;
                 case PRINT: System.err.println(n); return 0;
+                // The number the VM has for a method: class.name(arguments)result.
+                case INTRINSIC:
+                    for (jdk.vm.ci.hotspot.VMIntrinsicMethod m : config.getIntrinsics())
+                        if (n.equals(m.declaringClass.replace('.', '/') + "." + m.name + m.descriptor)) return m.id;
+                    return Long.MIN_VALUE;
                 default: throw new IllegalArgumentException("no question " + what);
             }
             if (v == null) return Long.MIN_VALUE;

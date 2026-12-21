@@ -31,6 +31,7 @@
 (import "jvm.method" :as method)
 (import "jvm.calls" :as calls)
 (import "jvm.inlining" :as inlining)
+(import "jvm.intrinsics" :as intrinsics)
 (import "jvm.stubs" :as stubs)
 (import "jvm.build" :as build)
 (import "jvm.compile" :as compile)
@@ -44,7 +45,8 @@
    (here u32)                      ; the symbol for where the entry barrier is
    (leave u32)                     ; and for where an exception leaves the method
    (names (ArrayList u32))         ; and for the words of the data section
-   (stubs stubs/Stubs)])           ; made with the first method
+   (stubs stubs/Stubs)             ; made with the first method, as is what follows
+   (intrinsics (ArrayList build/Known))])
 (def compiler (var-static (ptr Compiler) (p/cast (ptr Compiler) 0)))
 
 (defn on-load [(vm (ptr u8)) (reserved (ptr u8))] (-> i32)
@@ -105,7 +107,7 @@
         :handles-entry (ask/needed a ask/CONSTANT "CodeInstaller::DEOPT_MH_HANDLER_ENTRY"))))
 
 ;;; What the compile puts in the code of the VM's.
-(defn compile-vm [(a (ptr ask/Asker)) (vm Vm) (made stubs/Stubs)] (-> build/Vm)
+(defn compile-vm [(c (ptr Compiler)) (a (ptr ask/Asker)) (vm Vm) (made stubs/Stubs)] (-> build/Vm)
   (let [heap (malloc-allocator)
         (mut bases) (ArrayList::new [i64] heap)
         (mut scales) (ArrayList::new [i64] heap)
@@ -159,6 +161,13 @@
               :unhook (function a "SharedRuntime::OSR_migration_end")
               :vm-call (.vm-call made) :new-instance (function a "JVMCIRuntime::new_instance")
               :new-array (function a "JVMCIRuntime::new_array") :new-arrays (function a "JVMCIRuntime::new_multi_array")
+              :copy (entry-point a "StubRoutines::_generic_arraycopy") :copy-words (entry-point a "StubRoutines::_jlong_disjoint_arraycopy")
+              :intrinsics (field c intrinsics)
+              :hash-shift (ask/needed a ask/CONSTANT "markWord::hash_shift") :hash-mask (ask/needed a ask/CONSTANT "markWord::hash_mask")
+              :class-klass (ask/needed a ask/FIELD "java_lang_Class::_klass_offset")
+              :class-array-klass (ask/needed a ask/FIELD "java_lang_Class::_array_klass_offset")
+              :layout (ask/needed a ask/FIELD "Klass::_layout_helper") :mirror (ask/needed a ask/FIELD "Klass::_java_mirror")
+              :state (ask/needed a ask/FIELD "InstanceKlass::_init_state") :ready (ask/needed a ask/CONSTANT "InstanceKlass::fully_initialized")
               :no-klass (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_non_oop_bits")
               :post-exceptions (ask/needed a ask/FIELD "JavaThread::_should_post_on_exceptions_flag"))))
 
@@ -476,9 +485,11 @@
   (let [why (unready a)]
     (if (> (len why) 0)
         (do (ask/named a ask/DECLINE why) 0)
-        (do (when (= (.unwind (.stubs c)) (: 0 u64)) (set! (.stubs c) (stubs/stubs! a)))
+        (do (when (= (.unwind (.stubs c)) (: 0 u64))
+              (set! (.stubs c) (stubs/stubs! a))
+              (set! (.intrinsics c) (intrinsics/table! a)))
             (let [vm (vm-of a (.stubs c))
-                  (mut what) (compile-vm a vm (.stubs c))
+                  (mut what) (compile-vm c a vm (.stubs c))
                   bci (ask/ask a ask/ENTRY-BCI 0 0)
                   (mut words) (attempt! c a vm (mut what) bci true)]
               ; What cannot be compiled may be something that was inlined.

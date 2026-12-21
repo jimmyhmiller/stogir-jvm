@@ -44,6 +44,10 @@
 (defstruct Slot [(kind u8) (shown bool)])
 
 ;;; What the compile knows of the VM, to put in the code.
+;;; A method that is done in place of a call of it (intrinsics.coil), by the VM's number for
+;;; it: how, with an operation and a number that mean what is said there of each way.
+(defstruct Known [(id i64) (how i64) (op i64) (imm i64)])
+
 (defstruct Vm
   [(polling-page i64) (pending i64)  ; where in the thread the polling page and a pending trap request are
    (uncommon u64)                    ; the uncommon trap blob
@@ -71,6 +75,12 @@
    (unhook u64)                      ; what is told that a running method's locals were taken over
    ; What a call of the VM goes through (stubs.coil), and what it calls.
    (vm-call u64) (new-instance u64) (new-array u64) (new-arrays u64)
+   (copy u64) (copy-words u64)       ; copies elements of arrays, if it can, and words
+   (intrinsics (ptr (ArrayList Known))) ; the methods that are done in place
+   (hash-shift i64) (hash-mask i64)  ; where an object's first word has its hash
+   ; Where a class as an object says what it is to the VM, and arrays of it are; and where
+   ; that says how big one is, whether it is ready (as `ready`), and what it is as an object.
+   (class-klass i64) (class-array-klass i64) (layout i64) (state i64) (ready i64) (mirror i64)
    (no-klass i64)                    ; an inline cache's class before it has one
    (post-exceptions i64)])           ; where in the thread it says a debugger wants to see them
 
@@ -336,7 +346,9 @@
 (const LENGTHS (: 1 u32))
 (defn elements [(e i64)] (-> u32) (cast u32 (+ 2 e)))
 (const KLASSES (: 20 u32))
-(defn field-group [(handle i64)] (-> u32) (cast u32 (+ 32 handle)))
+(defn field-group [(handle i64)] (-> u32) (if (< handle 0) ANYTHING (cast u32 (+ 32 handle))))
+;;; Of what may be anywhere, such as what Unsafe touches: nothing is said of it.
+(const ANYTHING (: 0 u32))
 (const READS (: 1 u32))
 
 (const WRITES (: 2 u32))
@@ -346,7 +358,7 @@
 (const THERE (: 8 u32))         ; an array that is not null has a length, whatever was tested
 
 (defn certified! [(b (ptr Build)) (v u32) (group u32) (bytes i64) (grants u32)] (-> u32)
-  (cir/access! (.f b) v HEAP group (: 0 u32) (cast u32 bytes) grants)
+  (when (!= group ANYTHING) (cir/access! (.f b) v HEAP group (: 0 u32) (cast u32 bytes) grants))
   v)
 
 (defn not-null! [(b (ptr Build)) (at i64) (a u32)] (-> void)

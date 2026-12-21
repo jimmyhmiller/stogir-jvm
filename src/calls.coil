@@ -95,3 +95,10 @@
       (free! (mut registers))
       (free! (mut code))
       (cond (= k bc/VOID) (cir/none) (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (tracked! b v) :else v))))
+
+;;; Where the ways a call goes meet; none yet if none goes on.
+(defstruct Joining [(block u32)])
+(defn meet! [(b (ptr Build)) (m (mut Joining)) (result u32) (v u32)] (-> void)
+  (when (= (.block m) (cir/none)) (set! (.block m) (cir/new-block! (.f b))))
+  (when (!= v (cir/none)) (cir/def-var! (.f b) result v))
+  (cir/br! (.f b) (.block m)))

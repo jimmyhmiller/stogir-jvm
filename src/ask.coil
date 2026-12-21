@@ -57,6 +57,7 @@
 (const DECLINE 5)
 (const RETRY 6)
 (const PRINT 7)
+(const INTRINSIC 8)
 (const NONE (: -9223372036854775808 i64))
 
 (defn ask [(a (ptr Asker)) (what i64) (x i64) (y i64)] (-> i64)

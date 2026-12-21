@@ -66,16 +66,34 @@
   (cir/op2! (.f b) cop/OP-ADD cop/T-I64 (cir/op2! (.f b) cop/OP-LSHR cop/T-I64 p (long! b (.card-shift (.vm b))) 0 0)
             (long! b (.cards (.vm b))) 0 0))
 
-;;; While G1 marks, a reference about to be written over is put in the thread's queue.
-(defn note-old! [(b (ptr Build)) (p u32) (offset i64) (group u32)] (-> void)
+;;; On in a cold block that is gone to while G1 marks, and otherwise to `on`.
+(defn marking! [(b (ptr Build)) (on u32)] (-> void)
   (let [f (.f b)
-        vm (.vm b)
-        on (cir/new-block! f)
-        idle (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 (thread! b) (.marking vm) 1 false) (long! b 0))
+        idle (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 (thread! b) (.marking (.vm b)) 1 false) (long! b 0))
         marking (cir/new-block! f)]
     (cir/mark-cold! f marking)
     (cir/condbr! f idle on marking)
-    (cir/set-block! f marking)
+    (cir/set-block! f marking)))
+
+;;; While G1 marks, reference `v`, which it may not find where it was, is put in the
+;;; thread's queue if it is not null.
+(defn note-value! [(b (ptr Build)) (v u32)] (-> void)
+  (let [f (.f b)
+        vm (.vm b)
+        on (cir/new-block! f)
+        some (cir/new-block! f)]
+    (marking! b on)
+    (cir/condbr! f (icmp! b cir/P-NE v (long! b 0)) some on)
+    (cir/set-block! f some)
+    (queue! b v (.marked-index vm) (.marked-buffer vm) (.note-old vm) on)
+    (cir/set-block! f on)))
+
+;;; The same of a reference about to be written over.
+(defn note-old! [(b (ptr Build)) (p u32) (offset i64) (group u32)] (-> void)
+  (let [f (.f b)
+        vm (.vm b)
+        on (cir/new-block! f)]
+    (marking! b on)
     (let [shift (.oop-shift vm)
           kept (cir/load-mem! f cop/T-I64 p offset (if (< shift 0) 8 4) false)
           old (if (< shift 0) kept (widened! b kept shift (.oop-base vm)))
@@ -130,6 +148,26 @@
     (cir/set-block! f none)
     (let [values [thread x]] (leaf-call! b full values))
     (cir/br! f on)))
+
+;;; `v` at `p`, if `was` is there: what was, or whether it was `was`. The collector is told
+;;; as of a store.
+(defn swap-reference! [(b (ptr Build)) (p u32) (was u32) (v u32) (wanted bool)] (-> u32)
+  (let [f (.f b)
+        vm (.vm b)
+        shift (.oop-shift vm)
+        kept (if (< shift 0) was (narrowed! b was shift (.oop-base vm)))
+        new (if (< shift 0) v (narrowed! b v shift (.oop-base vm)))]
+    (when (.regions vm) (note-value! b was))
+    (let [old (cir/op3! f cop/OP-CMPXCHG cop/T-I64 p kept new 0 (if (< shift 0) 8 4))
+          done (icmp! b cir/P-EQ old kept)]
+      (when (not (null? b v))
+        (let [stored (cir/new-block! f) on (cir/new-block! f)]
+          (cir/condbr! f done stored on)
+          (cir/set-block! f stored)
+          (if (.regions vm) (note-stored! b p v p) (do (cir/store-mem! f (card! b p) (long! b 0) 0 1) (do)))
+          (cir/br! f on)
+          (cir/set-block! f on)))
+      (if wanted (tracked! b (if (< shift 0) old (widened! b old shift (.oop-base vm)))) (as-int! b done)))))
 
 ;;; ---- arrays ------------------------------------------------------------------------
 
@@ -270,7 +308,11 @@
         group (field-group (.handle x))
         signed (or (= (.kind x) 1) (= (.kind x) 2))
         ty (if (= k bc/FLOAT) cop/T-F32 (if (= k bc/DOUBLE) cop/T-F64 cop/T-I64))]
-    (cond (= k bc/OBJECT) (reference! b o (.offset x) group (.volatile x))
+    (cond (= k bc/OBJECT)
+            (let [v (reference! b o (.offset x) group (.volatile x))]
+              ; What is read out of a Reference is in use from now on, whatever the collector found.
+              (when (and (.referent x) (.regions (.vm b))) (note-value! b v))
+              v)
           (.volatile x)
             (let [w (cir/op1! f cop/OP-ATOMIC-LOAD cop/T-I64 (cir/addi! f o (.offset x)) 0 bytes)]
               (cond (= k bc/LONG) w
@@ -309,6 +351,34 @@
 ;;; writes; `done!` joins them.
 (defstruct Making [(object u32) (join u32) (var u32)])
 
+;;; `bytes` of the thread's own piece of the heap, an object of class `klass` begun in them;
+;;; or on to `other` if they are not there.
+(defn carve! [(b (ptr Build)) (klass u32) (bytes u32) (other u32)] (-> u32)
+  (let [f (.f b)
+        vm (.vm b)
+        begun (cir/new-block! f)
+        thread (thread! b)
+        top (cir/load-mem! f cop/T-I64 thread (.room vm) 8 false)
+        after (cir/op2! f cop/OP-ADD cop/T-I64 top bytes 0 0)]
+    (cir/condbr! f (icmp! b cir/P-ULE after (cir/load-mem! f cop/T-I64 thread (.room-end vm) 8 false)) begun other)
+    (cir/set-block! f begun)
+    (cir/store-mem! f thread after (.room vm) 8)
+    (cir/store-mem! f top (long! b (.header vm)) 0 8)
+    (cir/store-mem! f top (narrow-klass! b klass) (.klass-offset vm) (klass-bytes b))
+    (tracked! b top)))
+
+(defn klass-bytes [(b (ptr Build))] (-> i64) (if (< (.klass-shift (.vm b)) 0) 8 4))
+;;; Where what an object has after its class begins.
+(defn after-klass [(b (ptr Build))] (-> i64) (+ (.klass-offset (.vm b)) (klass-bytes b)))
+(defn narrow-klass! [(b (ptr Build)) (klass u32)] (-> u32)
+  (let [f (.f b)
+        shift (.klass-shift (.vm b))
+        base (.klass-base (.vm b))
+        x (cir/val f klass)]
+    (cond (< shift 0) klass
+          (= (cast i64 (.op x)) cop/OP-CONST) (long! b (>> (- (.imm x) base) shift))
+          :else (cir/op2! f cop/OP-LSHR cop/T-I64 (cir/op2! f cop/OP-SUB cop/T-I64 klass (long! b base) 0 0) (long! b shift) 0 0))))
+
 (defn begin-object! [(b (ptr Build)) (at i64) (t link/Type) (bytes u32) (fits u32) (entry u64) (values (slice u32))] (-> Making)
   (let [f (.f b)
         vm (.vm b)
@@ -316,25 +386,17 @@
         join (cir/new-block! f)
         other (cir/new-block! f)
         near (cir/new-block! f)
-        begun (cir/new-block! f)]
+        rest (cir/new-block! f)]
     (cir/mark-cold! f other)
     (cir/condbr! f fits near other)
     (cir/set-block! f near)
-    (let [thread (thread! b)
-          top (cir/load-mem! f cop/T-I64 thread (.room vm) 8 false)
-          after (cir/op2! f cop/OP-ADD cop/T-I64 top bytes 0 0)]
-      (cir/condbr! f (icmp! b cir/P-ULE after (cir/load-mem! f cop/T-I64 thread (.room-end vm) 8 false)) begun other)
+    (let [object (carve! b (long! b (.klass t)) bytes other)]
+      (cir/br! f rest)
       (cir/set-block! f other)
       (cir/def-var! f made (vm-call! b at entry values))
       (cir/br! f join)
-      (cir/set-block! f begun)
-      (cir/store-mem! f thread after (.room vm) 8)
-      (cir/store-mem! f top (long! b (.header vm)) 0 8)
-      (if (< (.klass-shift vm) 0)
-          (cir/store-mem! f top (long! b (.klass t)) (.klass-offset vm) 8)
-          (cir/store-mem! f top (long! b (>> (- (.klass t) (.klass-base vm)) (.klass-shift vm))) (.klass-offset vm) 4))
-      (tracked! b top)
-      (Making :object top :join join :var made))))
+      (cir/set-block! f rest)
+      (Making :object object :join join :var made))))
 
 (defn done! [(b (ptr Build)) (m Making)] (-> u32)
   (publish! b)
@@ -351,7 +413,7 @@
         (let [f (.f b)
               klass [(long! b (.klass t))]
               m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)
-              first (+ (.klass-offset (.vm b)) (if (< (.klass-shift (.vm b)) 0) 8 4))]
+              first (after-klass b)]
           ; The fields, zero: a half word that is left over, then whole ones.
           (when (!= (% first 8) 0) (cir/store-mem! f (.object m) (long! b 0) first 4))
           (let [from (* 8 (/ (+ first 7) 8))]
@@ -419,6 +481,11 @@
         kept
         (let [wide (if (= shift 0) kept (cir/op2! f cop/OP-SHL cop/T-I64 kept (long! b shift) 0 0))]
           (if (= (.klass-base vm) 0) wide (cir/op2! f cop/OP-ADD cop/T-I64 wide (long! b (.klass-base vm)) 0 0))))))
+
+;;; Class `k` as an object, which the VM keeps a handle of.
+(defn mirror! [(b (ptr Build)) (k u32)] (-> u32)
+  (let [handle (certified! b (cir/load-mem! (.f b) cop/T-I64 k (.mirror (.vm b)) 8 false) KLASSES 8 (| READS KEPT))]
+    (tracked! b (cir/load-mem! (.f b) cop/T-I64 handle 0 8 false))))
 
 ;;; Whether class `k` is class `of` or extends it, 0 or 1. `check` is where in `k` it would
 ;;; be found: its place among the classes `k` extends, or where one of the others was last.

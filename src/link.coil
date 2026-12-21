@@ -41,15 +41,17 @@
 ;;; A field. `kind` is JavaKind's, so 0 to 3 are boolean, byte, short and char; `owner` the
 ;;; class as a reference, which has the static ones; `value` what a static final one is
 ;;; for good, as `constant` says: 0 not known, 1 a number, 2 null, 3 a reference.
-(defstruct Field [(known bool) (handle i64) (offset i64) (kind i64) (volatile bool) (final bool) (owner i64) (constant i64) (value i64)])
+;;; `referent`: it is what a Reference refers to, which a collector may be about to clear.
+(defstruct Field [(known bool) (handle i64) (offset i64) (kind i64) (volatile bool) (final bool) (referent bool) (owner i64) (constant i64) (value i64)])
 
 (defn field-at [(a (ptr ask/Asker)) (method i64) (entry i64) (op i64)] (-> Field)
   (let [h (ask/ask a ask/FIELD-AT method (+ (* entry 256) op))]
     (if (< h 0)
-        (Field :known false :handle h :offset 0 :kind 0 :volatile false :final false :owner -1 :constant 0 :value 0)
+        (Field :known false :handle h :offset 0 :kind 0 :volatile false :final false :referent false :owner -1 :constant 0 :value 0)
         (let [constant (if (= op bc/GETSTATIC) (ask/ask a ask/FIELD-FACT h 5) 0)]
           (Field :known true :handle h :offset (ask/ask a ask/FIELD-FACT h 0) :kind (ask/ask a ask/FIELD-FACT h 1)
                  :volatile (= (ask/ask a ask/FIELD-FACT h 2) 1) :final (= (ask/ask a ask/FIELD-FACT h 3) 1)
+                 :referent (= (ask/ask a ask/FIELD-FACT h 6) 1)
                  :owner (if (<= op 179) (ask/ask a ask/FIELD-FACT h 4) -1)
                  :constant constant
                  :value (if (or (= constant 1) (= constant 3)) (ask/ask a ask/FIELD-VALUE h 0) 0))))))

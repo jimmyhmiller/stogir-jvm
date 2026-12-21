@@ -14,10 +14,11 @@ arguments() {
         Objects) echo 60000;;
         Locks) echo 60000;;
         Handles) echo 40000;;
+        Known) echo 40000;;
     esac
 }
 names=("$@")
-[[ ${#names[@]} -gt 0 ]] || names=(Arrays Kernels Rounds Objects Locks Handles)
+[[ ${#names[@]} -gt 0 ]] || names=(Arrays Kernels Rounds Objects Locks Handles Known)
 bad=0
 for name in "${names[@]}"; do
     out=$(mktemp -d)

@@ -25,6 +25,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.inlining" :as inlining)
+(import "jvm.intrinsics" :as intrinsics)
 (import "jvm.locks" :as locks)
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
@@ -307,7 +308,7 @@
         n (len (.ways plan))
         (mut blocks) (ArrayList::new [u32] (malloc-allocator))
         result (if (= k bc/VOID) (cir/none) (cir/new-var! f (type-of k)))
-        (mut meet) (Joining :block (cir/none))]
+        (mut meet) (calls/Joining :block (cir/none))]
     ; Which it is, with the arguments still on the stack for the interpreter.
     (when (and (> n 0) (!= (.klass (get (.ways plan) 0)) 0))
       (let [klass (objects/klass! b (get (.values s) 0))]
@@ -322,7 +323,7 @@
     (calls/begun! b s)
     ; What is left where the tests end: the last way, or the call by class.
     (when (= (.rest plan) inlining/CALL)
-      (meet! b (mut meet) result (calls/java-call! b s (.handle (.callee s)) (if (= (.op s) 185) INTERFACE VIRTUAL))))
+      (calls/meet! b (mut meet) result (calls/java-call! b s (.handle (.callee s)) (if (= (.op s) 185) INTERFACE VIRTUAL))))
     (when (> n (len blocks)) (one-way! b s (.method (get (.ways plan) (- n 1))) (mut meet) result))
     (for [i (range 0 (len blocks))]
       (cir/set-block! f (get blocks i))
@@ -334,21 +335,14 @@
             (when (!= k bc/VOID) (give! b k (cir/use-var! f result)))
             true))))
 
-;;; Where ways that go on meet; none yet if none did.
-(defstruct Joining [(block u32)])
-(defn meet! [(b (ptr Build)) (m (mut Joining)) (result u32) (v u32)] (-> void)
-  (when (= (.block m) (cir/none)) (set! (.block m) (cir/new-block! (.f b))))
-  (when (!= v (cir/none)) (cir/def-var! (.f b) result v))
-  (cir/br! (.f b) (.block m)))
-
 ;;; The call where it is known to be of the method `h`.
-(defn one-way! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
-  (if (inlining/inlined-there? b (.at s) h)
-      (inline! b s h (mut m) result)
-      (meet! b (mut m) result (calls/java-call! b s h (if (.static (.callee s)) STATIC SPECIAL)))))
+(defn one-way! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+  (cond (intrinsics/done! b s h (mut m) result) (do)
+        (inlining/inlined-there? b (.at s) h) (inline! b s h (mut m) result)
+        :else (calls/meet! b (mut m) result (calls/java-call! b s h (if (.static (.callee s)) STATIC SPECIAL)))))
 
 ;;; The method `h` here instead of a call of it.
-(defn inline! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+(defn inline! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
   (let [f (.f b)
         (mut what) (method/method-of (.asker b) h)
         (mut c) (build f (.maps b) (.tests b) (mut what) (.vm b) (.whole b) (.asker b) (.maker b) (.data-names b) (.leave b))
