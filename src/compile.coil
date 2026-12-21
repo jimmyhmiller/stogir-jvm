@@ -592,6 +592,7 @@
   (let [f (.f b)
         m (.method b)]
     (cir/reset! f "method")
+    (set! (.keeps-none f) true)
     (cir/set-block! f (cir/new-block! f))
     ; HotSpot passes Java's first int in the second register, and the eighth in the first;
     ; what there is no register for as C does, but each in a word of its own.
@@ -614,6 +615,7 @@
 (defn begin-at! [(b (ptr Build))] (-> u32)
   (let [f (.f b)]
     (cir/reset! f "loop")
+    (set! (.keeps-none f) true)
     (cir/set-block! f (cir/new-block! f))
     (cir/arg! f cop/T-I64 false)
     (set! (.rescue (.whole b)) (cir/alloca! f 8 8))

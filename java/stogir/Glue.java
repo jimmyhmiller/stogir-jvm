@@ -422,7 +422,19 @@ public final class Glue extends JVMCIServiceLocator {
                 dataPatches.toArray(new DataPatch[0]), false, frameSize,
                 rescue < 0 ? null : StackSlot.get(kindOf(JavaKind.Long), rescue, false), m, request.getEntryBCI(), request.getId(),
                 request.getJvmciEnv(), false);
-            runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
+            jdk.vm.ci.code.InstalledCode there = runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
+            if (dump != null) placed(dump, m, there.getStart(), code.length);
+        }
+
+        /** For tools/hot.py: where each method's code is, and its file. */
+        static synchronized void placed(String dump, HotSpotResolvedJavaMethod m, long start, int size) {
+            try {
+                java.nio.file.Files.writeString(java.nio.file.Path.of(dump, "placed.txt"),
+                    start + " " + size + " " + m.format("%H.%n").replace('/', '.') + "\n",
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            } catch (java.io.IOException e) {
+                throw new RuntimeException(e);
+            }
         }
 
         /**
