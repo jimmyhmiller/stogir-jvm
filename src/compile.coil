@@ -22,10 +22,13 @@
 (import "native-backend.jit.rounds" :as rounds)
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
+(import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
+(import "jvm.inlining" :as inlining)
 (import "jvm.locks" :as locks)
+(import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build value-kind? Lock catches? leaf-call! leaf-value! words wanted? Method Vm Slot Poll Unwritten NOTHING constant-at code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -168,7 +171,7 @@
 (defn rounds-of! [(b (ptr Build)) (bci i64)] (-> rounds/Rounds)
   (let [k (block-of b bci)]
     (when (= (.outer (get (.rounds b) k)) (cir/none))
-      (let [r (rounds/rounds! (.f b) (reach! b bci))]
+      (let [r (rounds/rounds! (.f b) (reach! b bci) BUDGET)]
         (set! (field b rounds) k r)
         (push! (field b unwritten) (Unwritten :block (.outer r) :from -2 :to bci))))
     (get (.rounds b) k)))
@@ -176,11 +179,28 @@
 ;;; The outer head of the loop at `bci`: from it, too, the interpreter can go on there.
 (defn write-head! [(b (ptr Build)) (r rounds/Rounds) (bci i64)] (-> void)
   (if (= (.loop-trap (.vm b)) 0)
-      (rounds/enter! (.f b) r BUDGET)
-      (let [leave (rounds/enter-or-leave! (.f b) r BUDGET)]
+      (rounds/enter! (.f b) r)
+      (let [leave (rounds/enter-or-leave! (.f b) r)]
         (cir/set-block! (.f b) leave)
         (trap! b bci (.loop-trap (.vm b)))
-        (cir-rounds/loop! (.tests b) (.outer r) (.inner r) leave BUDGET))))
+        (set! (field b leaves) (block-of b bci) leave))))
+
+;;; What a method inlined at `at` with a loop in it makes of the loops that call is in: none
+;;; is innermost any more, here or in what called this.
+(defn holds-loop! [(b (ptr Build)) (at i64)] (-> void)
+  (let [head (loops/within (field b loops) (block-of b at))]
+    (when (>= head 0) (set! (field b holding) head true))
+    (when (inlined? b) (holds-loop! (.caller b) (.call-at b)))))
+
+;;; The loops with a budget, now that all that is in them is there: one with another in it
+;;; polls every round after all, and the others are tested before their rounds.
+(defn give-loops! [(b (ptr Build))] (-> void)
+  (for [k (range 0 (len (.rounds b)))]
+    (let [r (get (.rounds b) k) leave (get (.leaves b) k)]
+      (cond (= (.outer r) (cir/none)) (do)
+            (get (.holding b) k) (rounds/poll-each! (.f b) r)
+            (!= leave (cir/none)) (cir-rounds/loop! (.tests b) (.outer r) (.inner r) leave BUDGET)
+            :else (do)))))
 
 ;;; The blocks made and not yet written, now that none is half written.
 (defn write-unwritten! [(b (ptr Build))] (-> void)
@@ -248,14 +268,107 @@
     ; What a constructor stored in final fields is seen by whoever sees the object.
     (when (and (.constructor (.method b)) (.final-written b)) (objects/publish! b))
     (if (= kind bc/VOID)
-        (cir/ret0! f)
+        (when (not (inlined? b)) (cir/ret0! f))
         (let [v (take! b kind)
-              n (cast i64 (.narrow (.method b)))]
-          (cir/ret1! f (word! b kind (cond (= n 90) (op2! b cop/OP-AND bc/INT v (int! b 1))                                     ; Z
-                             (= n 66) (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I8 v 0) 8)           ; B
-                             (= n 67) (op1! b cop/OP-ZEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 v 0) 16)         ; C
-                             (= n 83) (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 v 0) 16)         ; S
-                             :else v)))))))
+              n (cast i64 (.narrow (.method b)))
+              r (cond (= n 90) (op2! b cop/OP-AND bc/INT v (int! b 1))                                     ; Z
+                      (= n 66) (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I8 v 0) 8)           ; B
+                      (= n 67) (op1! b cop/OP-ZEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 v 0) 16)         ; C
+                      (= n 83) (op1! b cop/OP-SEXT cop/T-I32 (op1! b cop/OP-TRUNC cop/T-I16 v 0) 16)         ; S
+                      :else v)]
+          (if (inlined? b) (cir/def-var! f (.result b) r) (cir/ret1! f (word! b kind r)))))
+    (when (inlined? b)
+      (when (= (.after b) (cir/none)) (set! (.after b) (cir/new-block! f)))
+      (cir/br! f (.after b)))))
+
+;;; ---- calls ----------------------------------------------------------------------------
+
+;;; An instruction that calls. Whether the code goes on after it.
+(defn call! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
+  (let [c (code-of b)
+        entry (if (= op bc/INVOKEDYNAMIC) (bc/s4 c (+ at 1)) (bc/u2 c (+ at 1)))
+        callee (link/callee-at (.asker b) (.handle (.method b)) entry op)]
+    (if (not (.known callee))
+        (do (trap! b at (.unresolved-trap (.vm b))) false)
+        (let [(mut s) (calls/site! b at op callee)
+              on (if (.nothing callee)
+                     (do (calls/begun! b (mut s)) true)
+                     (let [(mut plan) (inlining/plan b (mut s))
+                           on (go-ways! b (mut s) (mut plan))]
+                       (free! (mut (.ways plan)))
+                       on))]
+          (calls/free-site! (mut s))
+          on))))
+
+;;; The call by each way it may go, and on where they meet.
+(defn go-ways! [(b (ptr Build)) (s (ptr calls/Site)) (plan (ptr inlining/Plan))] (-> bool)
+  (let [f (.f b)
+        k (.result s)
+        n (len (.ways plan))
+        (mut blocks) (ArrayList::new [u32] (malloc-allocator))
+        result (if (= k bc/VOID) (cir/none) (cir/new-var! f (type-of k)))
+        (mut meet) (Joining :block (cir/none))]
+    ; Which it is, with the arguments still on the stack for the interpreter.
+    (when (and (> n 0) (!= (.klass (get (.ways plan) 0)) 0))
+      (let [klass (objects/klass! b (get (.values s) 0))]
+        (for [i (range 0 n)]
+          (let [is (icmp! b cir/P-EQ klass (long! b (.klass (get (.ways plan) i))))]
+            (if (and (= i (- n 1)) (= (.rest plan) inlining/TRAP))
+                (check! b (.at s) is (.other-trap (.vm b)))
+                (let [there (cir/new-block! f) not-there (cir/new-block! f)]
+                  (push! (mut blocks) there)
+                  (cir/condbr! f is there not-there)
+                  (cir/set-block! f not-there)))))))
+    (calls/begun! b s)
+    ; What is left where the tests end: the last way, or the call by class.
+    (when (= (.rest plan) inlining/CALL)
+      (meet! b (mut meet) result (calls/java-call! b s (.handle (.callee s)) (if (= (.op s) 185) INTERFACE VIRTUAL))))
+    (when (> n (len blocks)) (one-way! b s (.method (get (.ways plan) (- n 1))) (mut meet) result))
+    (for [i (range 0 (len blocks))]
+      (cir/set-block! f (get blocks i))
+      (one-way! b s (.method (get (.ways plan) i)) (mut meet) result))
+    (free! (mut blocks))
+    (if (= (.block meet) (cir/none))
+        false
+        (do (cir/set-block! f (.block meet))
+            (when (!= k bc/VOID) (give! b k (cir/use-var! f result)))
+            true))))
+
+;;; Where ways that go on meet; none yet if none did.
+(defstruct Joining [(block u32)])
+(defn meet! [(b (ptr Build)) (m (mut Joining)) (result u32) (v u32)] (-> void)
+  (when (= (.block m) (cir/none)) (set! (.block m) (cir/new-block! (.f b))))
+  (when (!= v (cir/none)) (cir/def-var! (.f b) result v))
+  (cir/br! (.f b) (.block m)))
+
+;;; The call where it is known to be of the method `h`.
+(defn one-way! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (if (inlining/inlined-there? b (.at s) h)
+      (inline! b s h (mut m) result)
+      (meet! b (mut m) result (calls/java-call! b s h (if (.static (.callee s)) STATIC SPECIAL)))))
+
+;;; The method `h` here instead of a call of it.
+(defn inline! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        (mut what) (method/method-of (.asker b) h)
+        (mut c) (build f (.maps b) (.tests b) (mut what) (.vm b) (.whole b) (.asker b) (.maker b) (.data-names b) (.leave b))
+        (mut slot) 0]
+    (ask/ask (.asker b) ask/INLINED h 0)
+    (set! (.size (.whole b)) (+ (.size (.whole b)) (len (.bytes (.code what)))))
+    (set! (.caller c) b)
+    (set! (.call-at c) (.at s))
+    (set! (.after c) (.block m))
+    (set! (.result c) result)
+    (for [i (range 0 (len (.kinds s)))]
+      (let [k (cast i64 (get (.kinds s) i)) v (get (.values s) i)]
+        (store! (mut c) slot k v)
+        (when (and (= i 0) (not (.static what))) (set! (.receiver c) (cir/resolve f v)))
+        (set! slot (+ slot (bc/slots k)))))
+    (when (loops/any? (field (mut c) loops)) (holds-loop! b (.at s)))
+    (body! (mut c))
+    (set! (.block m) (.after c))
+    (free-build! (mut c))
+    (method/free-method! (mut what))))
 
 ;;; ---- instructions --------------------------------------------------------------------
 
@@ -275,7 +388,7 @@
       (= op bc/SIPUSH) (give! b bc/INT (int! b (bc/s2 c (+ at 1))))
       (or (= op bc/LDC) (= op bc/LDC-W) (= op bc/LDC2-W))
         (let [index (if (= op bc/LDC) (bc/u1 c (+ at 1)) (bc/u2 c (+ at 1)))
-              entry (constant-at (.method b) index)
+              entry (method/constant-at (.method b) index)
               kind (.kind entry)]
           (cond (< kind 0) (do (trap! b at (.unresolved-trap (.vm b))) (set! on false))
                 (= kind bc/OBJECT) (give! b bc/OBJECT (object! b (p/cast i64 (.bits entry))))
@@ -326,7 +439,7 @@
       (and (>= op bc/IRETURN) (<= op bc/ARETURN)) (do (return! b (local-kind (- op (- bc/IRETURN bc/ILOAD)) bc/ILOAD)) (set! on false))
       (= op bc/RETURN) (do (return! b bc/VOID) (set! on false))
       (and (>= op bc/GETSTATIC) (<= op 181)) (set! on (objects/field! b at op))
-      (and (>= op 182) (<= op bc/INVOKEDYNAMIC)) (set! on (calls/call! b at op))
+      (and (>= op 182) (<= op bc/INVOKEDYNAMIC)) (set! on (call! b at op))
       (= op bc/NEW) (set! on (objects/new! b at))
       (or (= op 188) (= op 189)) (set! on (objects/array! b at op))
       (= op bc/MULTIANEWARRAY) (set! on (objects/arrays! b at))
@@ -352,7 +465,7 @@
 ;;; athrow: out of the method, if nothing in it catches anything; what is caught, and what a
 ;;; debugger wants to see, the interpreter throws.
 (defn throw! [(b (ptr Build)) (at i64)] (-> void)
-  (if (catches? b)
+  (if (caught? b at)
       (trap! b at (.thrown-trap (.vm b)))
       (let [f (.f b)
             x (peek b 0 bc/OBJECT)
@@ -396,7 +509,7 @@
 
 ;;; ---- the function --------------------------------------------------------------------
 
-(defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (tests (ptr cir-rounds/Rounds)) (m (ptr Method)) (vm Vm)
+(defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (tests (ptr cir-rounds/Rounds)) (m (ptr method/Method)) (vm (ptr Vm)) (whole (ptr Whole))
              (asker (ptr ask/Asker)) (maker (ptr code/Maker)) (names (ptr (ArrayList u32))) (leave u32)] (-> Build)
   (let [heap (malloc-allocator)
         c (field m code)
@@ -406,23 +519,26 @@
         (mut block-at) (ArrayList::new [i64] heap)
         method-loops (loops-of c (mut leaders) (mut block-at))
         (mut b) (Build :f f :maps maps :tests tests :method m :vm vm
-                       :asker asker :maker maker :data-names names :leave leave :objects (ArrayList::new [i64] heap)
+                       :asker asker :maker maker :data-names names :leave leave :whole whole
+                       :caller (p/cast (ptr Build) 0) :call-at -1 :after (cir/none) :result (cir/none)
                        :receiver (cir/none) :final-written false
                        :locks (ArrayList::new [Lock] heap) :held 0 :helds (ArrayList::new [i64] heap)
                        :leaders leaders
                        :blocks (ArrayList::new [u32] heap) :entered (ArrayList::new [u8] heap)
                        :depths (ArrayList::new [i64] heap) :live (ArrayList::new [u64] heap)
                        :vars (ArrayList::new [u32] heap) :kinds (bc/kinds c) :work (ArrayList::new [i64] heap)
-                       :polls (ArrayList::new [Poll] heap) :slots (ArrayList::new [Slot] heap)
                        :block-at block-at :loops method-loops
-                       :rounds (ArrayList::new [rounds/Rounds] heap) :unwritten (ArrayList::new [Unwritten] heap)
-                       :rescue (cir/none) :reason "")]
+                       :rounds (ArrayList::new [rounds/Rounds] heap) :leaves (ArrayList::new [u32] heap)
+                       :holding (ArrayList::new [bool] heap) :unwritten (ArrayList::new [Unwritten] heap))]
+    (when (or (> (len (.handlers m)) 0) (!= (.locked m) 0)) (set! (.catches whole) true))
     (for [_ (range 0 n)] (do (push! (mut (.blocks b)) (cir/none)) (push! (mut (.depths b)) -1) (push! (mut (.helds b)) 0)))
     (extend-zeroed! (mut (.entered b)) (* n w))
     (extend-zeroed! (mut (.live b)) (* n (/ (+ (.locals c) 63) 64)))
     (for [_ (range 0 (* w 5))] (push! (mut (.vars b)) (cir/none)))
     (for [_ (range 0 (.count method-loops))]
-      (push! (mut (.rounds b)) (rounds/Rounds :outer (cir/none) :inner (cir/none) :left (cir/none))))
+      (push! (mut (.leaves b)) (cir/none))
+      (push! (mut (.holding b)) false)
+      (push! (mut (.rounds b)) (rounds/Rounds :outer (cir/none) :inner (cir/none) :left (cir/none) :budget (cir/none))))
     b))
 
 ;;; The loops of the code's blocks, numbered in order of where they begin; and into
@@ -453,13 +569,12 @@
       (free! (mut next))
       l)))
 
-(defn leaders-of [(m (ptr Method))] (-> (ArrayList bool))
+(defn leaders-of [(m (ptr method/Method))] (-> (ArrayList bool))
   (let [(mut l) (bc/leaders (field m code))]
     (for [h (.handlers m)] (set! (mut l) (.target h) true))
     l))
 
 (defn free-build! [(b (ptr Build))] (-> void)
-  (free! (field b objects))
   (free! (field b locks))
   (free! (field b helds))
   (free! (field b leaders))
@@ -470,12 +585,12 @@
   (free! (field b block-at))
   (loops/free-loops! (field b loops))
   (free! (field b rounds))
+  (free! (field b leaves))
+  (free! (field b holding))
   (free! (field b unwritten))
   (free! (field b vars))
   (bc/free-kinds! (field b kinds))
-  (free! (field b work))
-  (free! (field b polls))
-  (free! (field b slots)))
+  (free! (field b work)))
 
 ;;; The first block of `f`: the method's arguments into its locals. What the entry
 ;;; does besides follows, then `body!`.
@@ -499,7 +614,7 @@
                                     :else a))
           (when (and (= i 0) (not (.static m))) (set! (.receiver b) a))
           (set! slot (+ slot (bc/slots kind))))))
-    (set! (.rescue b) (cir/alloca! f 8 8))))
+    (set! (.rescue (.whole b)) (cir/alloca! f 8 8))))
 
 ;;; The same for code that takes over from the interpreter: where that left the locals.
 (defn begin-at! [(b (ptr Build))] (-> u32)
@@ -507,7 +622,7 @@
     (cir/reset! f "loop")
     (cir/set-block! f (cir/new-block! f))
     (cir/arg! f cop/T-I64 false)
-    (set! (.rescue b) (cir/alloca! f 8 8))
+    (set! (.rescue (.whole b)) (cir/alloca! f 8 8))
     (cir/arg! f cop/T-I64 false)))
 
 ;;; At `bci`, where a loop begins and the stack is empty, the locals, of the kinds `entered`
@@ -555,4 +670,5 @@
   (while (and (> (len (.work b)) 0) (not (declined? b)))
     (let [next (get (.work b) (- (len (.work b)) 1))]
       (pop! (field b work))
-      (block! b next))))
+      (block! b next)))
+  (when (not (declined? b)) (give-loops! b)))

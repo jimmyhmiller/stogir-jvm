@@ -28,7 +28,9 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
+(import "jvm.method" :as method)
 (import "jvm.calls" :as calls)
+(import "jvm.inlining" :as inlining)
 (import "jvm.stubs" :as stubs)
 (import "jvm.build" :as build)
 (import "jvm.compile" :as compile)
@@ -120,6 +122,7 @@
               ; lets it not be entered again until it is made anew.
               :null-trap (ask/ask a ask/TRAP 1 0) :range-trap (ask/ask a ask/TRAP 2 0)
               :zero-trap (ask/ask a ask/TRAP 11 0) :cast-trap (ask/ask a ask/TRAP 3 0) :store-trap (ask/ask a ask/TRAP 4 0)
+              :other-trap (ask/ask a ask/TRAP inlining/TYPE-CHECKED 2)
               :thrown-trap (ask/ask a ask/TRAP 8 0) :unresolved-trap (ask/ask a ask/TRAP 9 2)
               ; LoopLimitCheck; and once that came, no more.
               :loop-trap (if (> (ask/ask a ask/LEFT 0 13) 0) 0 (ask/ask a ask/TRAP 13 2))
@@ -163,41 +166,6 @@
   (if regions (ask/needed a ask/CONSTANT (format (malloc-allocator) "G1ThreadLocalData::{}" name)) 0))
 (defn function [(a (ptr ask/Asker)) (name String)] (-> u64) (p/cast u64 (ask/needed a ask/ADDRESS name)))
 (defn entry-point [(a (ptr ask/Asker)) (name String)] (-> u64) (p/cast u64 (ask/needed a ask/FIELD name)))
-
-(defn method-of [(a (ptr ask/Asker))] (-> build/Method)
-  (let [heap (malloc-allocator)
-        static (= (ask/ask a ask/IS-STATIC 0 0) 1)
-        s (link/signature a 0 (not static))
-        (mut m) (build/Method
-                  :code (bc/Bytecode :bytes (ask/bytes a ask/CODE 0) :locals (ask/ask a ask/MAX-LOCALS 0 0) :stack (ask/ask a ask/MAX-STACK 0 0))
-                  :arguments (.arguments s) :result (.result s) :narrow (.narrow s) :static static
-                  :constructor (= (ask/ask a ask/METHOD-FACT 0 0) 1)
-                  :locked (if (= (ask/ask a ask/SYNCHRONIZED 0 0) 0) 0 (if static 2 1)) :holder (ask/ask a ask/METHOD-FACT 0 1)
-                  :constants (ArrayList::new [build/Constant] heap) :handlers (ArrayList::new [build/Handler] heap))]
-    (for [k (range 0 (ask/ask a ask/HANDLERS 0 0))]
-      (push! (mut (.handlers m)) (build/Handler :start (ask/ask a ask/HANDLER-FACT 0 (* 4 k)) :end (ask/ask a ask/HANDLER-FACT 0 (+ (* 4 k) 1))
-                                                :target (ask/ask a ask/HANDLER-FACT 0 (+ (* 4 k) 2)))))
-    ; Each constant ldc loads, looked up now.
-    (let [c (p/cast (ptr bc/Bytecode) (field m code)) (mut at) 0]
-      (while (< at (len (.bytes c)))
-        (let [op (bc/u1 c at)]
-          (when (or (= op bc/LDC) (= op bc/LDC-W) (= op bc/LDC2-W))
-            (push! (mut (.constants m)) (constant a (if (= op bc/LDC) (bc/u1 c (+ at 1)) (bc/u2 c (+ at 1))))))
-          (set! at (bc/next-at c at)))))
-    m))
-
-(defn constant [(a (ptr ask/Asker)) (index i64)] (-> build/Constant)
-  (let [kind (ask/ask a ask/CONSTANT-KIND 0 index)]
-    (if (>= kind 0)
-        (build/Constant :index index :kind kind :bits (p/cast u64 (ask/ask a ask/CONSTANT-BITS 0 index)))
-        (let [h (ask/ask a ask/CONSTANT-OBJECT 0 index)]
-          (build/Constant :index index :kind (if (< h 0) -1 bc/OBJECT) :bits (p/cast u64 h))))))
-
-(defn free-method! [(m (ptr build/Method))] (-> void)
-  (free! (field (field m code) bytes))
-  (free! (field m arguments))
-  (free! (field m constants))
-  (free! (field m handlers)))
 
 ;;; What there is about the method, or the VM, that is not compiled yet; empty if nothing.
 (defn unready [(a (ptr ask/Asker))] (-> String)
@@ -285,15 +253,17 @@
         ; method throws itself: out of here, or if something here may catch it, to the
         ; interpreter; and where a frame it has taken the code away from goes back to.
         (a64/align! (mut code) 8)
-        (site! (mut sites) (mut count) MARK (len code) (.exceptions vm))
-        (for [at leaves] (a64/aim! (mut code) at (len code)))
-        (if (not (build/catches? b))
-            (do (a64/drop! (mut code) (- frame 16))
-                (a64/leave! (mut code))
-                (a64/go! (mut code) (.unwind vm)))
-            (do (a64/store! (mut code) (: 3 u32) a64/THREAD (.exception-pc vm))
-                (a64/store! (mut code) (: 0 u32) a64/THREAD (.exception vm))
-                (a64/go! (mut code) (.deopt-thrown vm))))
+        (when (.catches (.whole b))
+          (site! (mut sites) (mut count) MARK (len code) (.exceptions vm))
+          (a64/store! (mut code) (: 3 u32) a64/THREAD (.exception-pc vm))
+          (a64/store! (mut code) (: 0 u32) a64/THREAD (.exception vm))
+          (a64/go! (mut code) (.deopt-thrown vm)))
+        (when (or (> (len leaves) 0) (not (.catches (.whole b))))
+          (when (not (.catches (.whole b))) (site! (mut sites) (mut count) MARK (len code) (.exceptions vm)))
+          (for [at leaves] (a64/aim! (mut code) at (len code)))
+          (a64/drop! (mut code) (- frame 16))
+          (a64/leave! (mut code))
+          (a64/go! (mut code) (.unwind vm)))
         (site! (mut sites) (mut count) MARK (len code) (.deopt-entry vm))
         (a64/word! (mut code) (a64/near-address a64/LR))
         (a64/go! (mut code) (.deopt vm))
@@ -303,7 +273,7 @@
         (a64/go! (mut code) (.deopt vm))
         (veneers! (mut code) out body c)
         (let [(mut words) (ArrayList::new [u64] heap)
-              n (len (.objects b))]
+              n (len (.objects (.whole b)))]
           (push! (mut words) (cast u64 (len code)))
           (push! (mut words) (cast u64 frame))
           (push! (mut words) (p/cast u64 rescue))
@@ -313,7 +283,7 @@
           (for [_ (range 0 (+ 1 n))] (push! (mut words) 0))
           (push! (mut words) (cast u64 n))
           (for [k (range 0 n)]
-            (push! (mut words) (cast u64 (get (.objects b) k)))
+            (push! (mut words) (cast u64 (get (.objects (.whole b)) k)))
             (push! (mut words) (cast u64 (+ 8 (* 8 k)))))
           (for [x sites] (push! (mut words) x))
           (free! (mut code))
@@ -350,7 +320,7 @@
 ;;; Where in the data section what symbol `named` stands for is.
 (defn data-word [(b (ptr build/Build)) (c (ptr Compiler)) (named i64)] (-> i64)
   (let [(mut found) -1]
-    (for [k (range 0 (len (.objects b)))] (when (= (cast i64 (get (.names c) k)) named) (set! found k)))
+    (for [k (range 0 (len (.objects (.whole b))))] (when (= (cast i64 (get (.names c) k)) named) (set! found k)))
     (when (< found 0) (panic "compiled Java code names symbol {}, which is nothing of its own" named))
     (+ 8 (* 8 found))))
 
@@ -404,7 +374,7 @@
 (defn calls! [(b (ptr build/Build)) (vm Vm) (table (ptr maps/Table)) (body i64) (sites (mut (ArrayList u64))) (count (mut i64))] (-> i64)
   (let [(mut rescue) -1]
     (for [s (.sites table)]
-      (let [poll (get (.polls b) (cast i64 (.site s)))
+      (let [poll (get (.polls (.whole b)) (cast i64 (.site s)))
             end (+ body (.at s))
             java (= (.kind poll) build/JAVA)
             by-class (or (= (.how poll) build/VIRTUAL) (= (.how poll) build/INTERFACE))
@@ -421,29 +391,31 @@
         (when java
           (push! (mut sites) (cast u64 (.callee poll)))
           (push! (mut sites) (if by-class 0 1)))
-        (push! (mut sites) 1)                                ; one frame
-        (push! (mut sites) 0)                                ; the method
-        (push! (mut sites) (if java 1 0))
-        (push! (mut sites) (cast u64 (.bci poll)))
-        (push! (mut sites) (cast u64 (.locals poll)))
-        (push! (mut sites) (cast u64 (.stack poll)))
-        (for [i (range 0 (+ (.locals poll) (.stack poll)))]
-          (let [slot (get (.slots b) (+ (.first poll) i))
-                k (cast i64 (.kind slot))]
-            (push! (mut sites) (cast u64 (if (= k bc/HALF) bc/ILLEGAL k)))
-            (if (.shown slot)
-                (do (place! (mut sites) table (get (.places table) (+ (cast i64 (.place s)) shown)))
-                    (set! shown (+ shown 1)))
-                (do (push! (mut sites) 0) (push! (mut sites) 0)))))
-        ; The locks held: the object of each, and where its header is.
-        (push! (mut sites) (cast u64 (.held poll)))
-        (for [_ (range 0 (.held poll))]
-          (let [owner (get (.places table) (+ (cast i64 (.place s)) shown))
-                place (get (.places table) (+ (cast i64 (.place s)) (+ shown 1)))]
-            (place! (mut sites) table owner)
-            (when (not (.framed place)) (panic "where a lock keeps the header of its object is not in the frame"))
-            (push! (mut sites) (p/cast u64 (+ (.frame table) (.value place))))
-            (set! shown (+ shown 2))))
+        (push! (mut sites) (cast u64 (.frames poll)))
+        (for [n (range (.first poll) (+ (.first poll) (.frames poll)))]
+          (let [frame (get (.frames (.whole b)) n)]
+            (push! (mut sites) (cast u64 (.method frame)))
+            (push! (mut sites) (if (.during frame) 1 0))
+            (push! (mut sites) (cast u64 (.bci frame)))
+            (push! (mut sites) (cast u64 (.locals frame)))
+            (push! (mut sites) (cast u64 (.stack frame)))
+            (for [i (range 0 (+ (.locals frame) (.stack frame)))]
+              (let [slot (get (.slots (.whole b)) (+ (.first frame) i))
+                    k (cast i64 (.kind slot))]
+                (push! (mut sites) (cast u64 (if (= k bc/HALF) bc/ILLEGAL k)))
+                (if (.shown slot)
+                    (do (place! (mut sites) table (get (.places table) (+ (cast i64 (.place s)) shown)))
+                        (set! shown (+ shown 1)))
+                    (do (push! (mut sites) 0) (push! (mut sites) 0)))))
+            ; The locks held: the object of each, and where its header is.
+            (push! (mut sites) (cast u64 (.held frame)))
+            (for [_ (range 0 (.held frame))]
+              (let [owner (get (.places table) (+ (cast i64 (.place s)) shown))
+                    place (get (.places table) (+ (cast i64 (.place s)) (+ shown 1)))]
+                (place! (mut sites) table owner)
+                (when (not (.framed place)) (panic "where a lock keeps the header of its object is not in the frame"))
+                (push! (mut sites) (p/cast u64 (+ (.frame table) (.value place))))
+                (set! shown (+ shown 2))))))
         ; The references, wherever the maps have them.
         (push! (mut sites) (cast u64 (.roots s)))
         (for [r (range (cast i64 (.root s)) (+ (cast i64 (.root s)) (cast i64 (.roots s))))]
@@ -494,37 +466,50 @@
 (extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
 (defn show! [(f (ptr cir/Func))] (-> void)
   (when (!= (p/cast u64 (getenv c"STOGIR_JVM_CIR")) 0)
-    (println "{}" (cir-write/native f false (malloc-allocator)))))
+    ; At once: a panic that follows does not wait for what is buffered.
+    (let [text (cir-write/native f false (malloc-allocator))]
+      (write 2 (jni/c-string text) (len text))
+      (do))))
+(extern write :cc (cc/NativeCc::C) [i32 (ptr u8) i64] (-> i64))
 
 (defn compile-locked [(c (ptr Compiler)) (a (ptr ask/Asker))] (-> u64)
   (let [why (unready a)]
     (if (> (len why) 0)
         (do (ask/named a ask/DECLINE why) 0)
         (do (when (= (.unwind (.stubs c)) (: 0 u64)) (set! (.stubs c) (stubs/stubs! a)))
-            (let [(mut m) (method-of a)
+            (let [vm (vm-of a (.stubs c))
+                  (mut what) (compile-vm a vm (.stubs c))
                   bci (ask/ask a ask/ENTRY-BCI 0 0)
-                  vm (vm-of a (.stubs c))
-                  what (compile-vm a vm (.stubs c))
-                  (mut func) (cir/Func::new)
-                  f (p/cast (ptr cir/Func) (mut func))
-                  (mut b) (build! c a f (mut m) what)
-                  made (if (= bci -1)
-                           (do (compile/begin! (mut b))
-                               (barrier! (mut b) vm (.here c))
-                               (compile/body! (mut b)))
-                           (from-loop! c a (mut b) vm bci))
-                  r (if (not made)
-                        (do (ask/named a ask/DECLINE (.reason b)) 0)
-                        (finish! c a (mut b) vm (!= bci -1)))]
-              (free! (mut (.bases (.vm b))))
-              (free! (mut (.scales (.vm b))))
-              (compile/free-build! (mut b))
-              (cir/func-free! f)
-              (free-method! (mut m))
-              r)))))
+                  (mut words) (attempt! c a vm (mut what) bci true)]
+              ; What cannot be compiled may be something that was inlined.
+              (when (and (= words (: 0 u64)) (> (ask/ask a ask/INLINED 0 1) 0)) (set! words (attempt! c a vm (mut what) bci false)))
+              (free! (mut (.bases what)))
+              (free! (mut (.scales what)))
+              words)))))
 
-(defn build! [(c (ptr Compiler)) (a (ptr ask/Asker)) (f (ptr cir/Func)) (m (ptr build/Method)) (what build/Vm)] (-> build/Build)
-  (compile/build f (code/mapping! (.maker c) f 2) (code/tests! (.maker c) f) m what a (.maker c) (field c names) (.leave c)))
+;;; The method compiled, with others inlined or without; 0 if it is declined.
+(defn attempt! [(c (ptr Compiler)) (a (ptr ask/Asker)) (vm Vm) (what (ptr build/Vm)) (bci i64) (inlining bool)] (-> u64)
+  (let [(mut m) (method/method-of a 0)
+        (mut func) (cir/Func::new)
+        f (p/cast (ptr cir/Func) (mut func))
+        (mut w) (build/whole inlining)
+        (mut b) (build! c a f (mut m) what (mut w))
+        made (if (= bci -1)
+                 (do (compile/begin! (mut b))
+                     (barrier! (mut b) vm (.here c))
+                     (compile/body! (mut b)))
+                 (from-loop! c a (mut b) vm bci))
+        r (if (not made)
+              (do (ask/named a ask/DECLINE (.reason w)) 0)
+              (finish! c a (mut b) vm (!= bci -1)))]
+    (compile/free-build! (mut b))
+    (build/free-whole! (mut w))
+    (cir/func-free! f)
+    (method/free-method! (mut m))
+    r))
+
+(defn build! [(c (ptr Compiler)) (a (ptr ask/Asker)) (f (ptr cir/Func)) (m (ptr method/Method)) (what (ptr build/Vm)) (w (ptr build/Whole))] (-> build/Build)
+  (compile/build f (code/mapping! (.maker c) f 2) (code/tests! (.maker c) f) m what w a (.maker c) (field c names) (.leave c)))
 
 ;;; Code that takes over from the interpreter at `bci`. Of what kinds the locals are there,
 ;;; building the method from its beginning says.
@@ -540,9 +525,11 @@
             (for [i (range 0 n)] (push! (mut entered) (get (.entered b) (+ (* bci n) i))))
             (if (!= (get (.depths b) bci) 0)
                 (do (build/decline! b "the stack is not empty where a loop is entered") false)
-                (let [f (.f b) m (.method b) what (.vm b)]
+                (let [f (.f b) m (.method b) what (.vm b) w (.whole b) inlining (.inlining w)]
                   (compile/free-build! b)
-                  (p/store! b (build! c a f m what))
+                  (build/free-whole! w)
+                  (p/store! w (build/whole inlining))
+                  (p/store! b (build! c a f m what w))
                   (let [from (compile/begin-at! b)]
                     (barrier! b vm (.here c))
                     (let [made (compile/body-at! b bci from (slice entered) held)]

@@ -15,39 +15,17 @@
 (import "jvm.a64" :as a64)
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
+(import "jvm.method" :use [Method])
 
-;;; What a method is to the compile: its code, the kinds of its arguments (a receiver is
-;;; the first), what it returns (bc/VOID for nothing) and how a narrow int it returns is
-;;; made one.
-(defstruct Method
-  [(code bc/Bytecode)
-   (arguments (ArrayList u8))
-   (result i64)
-   (narrow u8)              ; Z, B, C or S, or 0
-   (static bool)
-   (constructor bool)
-   (locked i64)             ; of a synchronized one: 1 for its receiver, 2 for its class; or 0
-   (holder i64)             ; that class, by its handle
-   (constants (ArrayList Constant))
-   (handlers (ArrayList Handler))])
+;;; A call HotSpot has control in: the call, and from which of the `frames` on, how many,
+;;; what it was doing is: the method compiled, then each that was inlined into the one
+;;; before. Of a call of a Java method also which (its handle), and how (STATIC ...).
+(defstruct Poll [(call u32) (first i64) (frames i64) (kind i64) (callee i64) (how i64)])
 
-;;; An exception handler: the instructions it is for, and where it is.
-(defstruct Handler [(start i64) (end i64) (target i64)])
-
-;;; An entry of the constant pool that ldc loads: its kind, as JavaKind numbers them (-1
-;;; for one that is not known yet), and its bits; of a reference, its handle.
-(defstruct Constant [(index i64) (kind i64) (bits u64)])
-
-(defn constant-at [(m (ptr Method)) (index i64)] (-> Constant)
-  (let [(mut found) (Constant :index index :kind -2 :bits 0)]
-    (for [c (.constants m)] (when (= (.index c) index) (set! found c)))
-    (when (= (.kind found) -2) (panic "ldc of entry {}, which nobody looked up" index))
-    found))
-
-;;; A call HotSpot has control in: the call, which instruction the interpreter goes on at,
-;;; and from where in `slots` the kind of each local and place on the stack is. Of a call
-;;; of a Java method also which (its handle), and how (STATIC ...).
-(defstruct Poll [(call u32) (bci i64) (first i64) (locals i64) (stack i64) (held i64) (kind i64) (callee i64) (how i64)])
+;;; What a method was doing: which (its handle), the instruction the interpreter goes on
+;;; at, whether that is a call that is being done, how many locks are held, and from where
+;;; in `slots` the kind of each local and place on the stack is.
+(defstruct Frame [(method i64) (bci i64) (during bool) (first i64) (locals i64) (stack i64) (held i64)])
 
 ;;; What there is at the end of such a call's code: a poll, which faults at its last
 ;;; instruction; a call of a stub, which returns to its end, or for a trap does not; or a
@@ -72,6 +50,7 @@
    ; Why traps are, as HotSpot encodes that.
    (null-trap i64) (range-trap i64) (zero-trap i64) (cast-trap i64) (store-trap i64)
    (thrown-trap i64)                 ; an exception thrown, or something else the interpreter does
+   (other-trap i64)                  ; the receiver is of a class not seen before: the same
    (unresolved-trap i64)             ; what an instruction names is not known: the code is made again
    (loop-trap i64)                   ; at a loop, for what a round of it would have; 0 to test nothing there
    ; How objects are laid out.
@@ -103,17 +82,44 @@
 ;;; frame object for what was in its header.
 (defstruct Lock [(owner u32) (place u32)])
 
+;;; What is one for the whole compile, however many methods are inlined.
+(defstruct Whole
+  [(objects (ArrayList i64))       ; the references in the words of the data section, by their handles
+   (polls (ArrayList Poll))
+   (frames (ArrayList Frame))
+   (slots (ArrayList Slot))
+   (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
+   (catches bool)                  ; whether an exception may be for something here
+   (inlining bool)                 ; whether methods are inlined
+   (size i64)                      ; how many bytes of bytecode were
+   (reason String)])               ; why it cannot be compiled
+
+(defn whole [(inlining bool)] (-> Whole)
+  (let [heap (malloc-allocator)]
+    (Whole :objects (ArrayList::new [i64] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
+           :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :size 0 :reason "")))
+(defn free-whole! [(w (ptr Whole))] (-> void)
+  (free! (field w objects))
+  (free! (field w polls))
+  (free! (field w frames))
+  (free! (field w slots)))
+
+;;; A method being compiled: the one that was asked for, or one inlined into `caller`.
 (defstruct Build
   [(f (ptr cir/Func))
    (maps (ptr cir-maps/Maps))
    (tests (ptr cir-rounds/Rounds)) ; the loops left at their heads if a round would go wrong
-   (method (ptr Method))
-   (vm Vm)
+   (vm (ptr Vm))
    (asker (ptr ask/Asker))
    (maker (ptr code/Maker))
    (data-names (ptr (ArrayList u32))) ; the maker's symbols for the words of the data section
    (leave u32)                     ; and for where an exception leaves the method
-   (objects (ArrayList i64))       ; the references in those words, by their handles
+   (whole (ptr Whole))
+   (method (ptr Method))
+   (caller (ptr Build))            ; null of the one asked for
+   (call-at i64)                   ; the instruction of the caller's that calls this one
+   (after u32)                     ; where it goes on, once this returned; the result is in `result`
+   (result u32)
    (receiver u32)                  ; the receiver, which is not null; none if there is none
    (final-written bool)            ; whether a final field was stored
    (locks (ArrayList Lock))        ; the first `held` of them are held now
@@ -127,14 +133,14 @@
    (block-at (ArrayList i64))      ; by bci, the number of the block it is in, from 0 at 0
    (loops loops/Loops)             ; of those blocks
    (rounds (ArrayList rounds/Rounds)) ; by block, the heads of a loop that has a budget, once made
+   (leaves (ArrayList u32))        ; and the block that leaves from there; none if there is none
+   (holding (ArrayList bool))      ; and whether a method was inlined in it that has a loop
    (unwritten (ArrayList Unwritten))  ; blocks made, to be written once the one being written ends
    (vars (ArrayList u32))          ; by slot and kind
    (kinds bc/Kinds)
-   (work (ArrayList i64))          ; blocks to be compiled
-   (polls (ArrayList Poll))
-   (slots (ArrayList Slot))
-   (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
-   (reason String)])
+   (work (ArrayList i64))])        ; blocks to be compiled
+
+(defn inlined? [(b (ptr Build))] (-> bool) (!= (p/cast i64 (.caller b)) 0))
 
 (defn code-of [(b (ptr Build))] (-> (ptr bc/Bytecode)) (field (.method b) code))
 
@@ -144,12 +150,16 @@
 
 (defn words [(b (ptr Build))] (-> i64) (/ (+ (locals b) 63) 64))
 
-;;; Whether an exception may be for something here: a handler, or a lock to let go.
-(defn catches? [(b (ptr Build))] (-> bool)
-  (or (> (len (.handlers (.method b))) 0) (or (> (len (.locks b)) 0) (!= (.locked (.method b)) 0))))
-(defn declined? [(b (ptr Build))] (-> bool) (> (len (.reason b)) 0))
+;;; Whether an exception out of the instruction at `at` may be for something here or in what
+;;; called this: a handler, or a lock to let go.
+(defn caught? [(b (ptr Build)) (at i64)] (-> bool)
+  (let [(mut yes) (or (> (.held b) 0) (!= (.locked (.method b)) 0))]
+    (for [h (.handlers (.method b))] (when (and (>= at (.start h)) (< at (.end h))) (set! yes true)))
+    (or yes (and (inlined? b) (caught? (.caller b) (.call-at b))))))
 
-(defn decline! [(b (ptr Build)) (why String)] (-> void) (when (not (declined? b)) (set! (.reason b) why)))
+(defn declined? [(b (ptr Build))] (-> bool) (> (len (.reason (.whole b))) 0))
+
+(defn decline! [(b (ptr Build)) (why String)] (-> void) (when (not (declined? b)) (set! (.reason (.whole b)) why)))
 
 ;;; ---- types --------------------------------------------------------------------------------
 
@@ -310,9 +320,9 @@
 ;;; The reference that HotSpot knows by `handle`, from the word of the data section it is
 ;;; kept in, where a collector changes it.
 (defn object! [(b (ptr Build)) (handle i64)] (-> u32)
-  (let [(mut k) 0]
-    (while (and (< k (len (.objects b))) (!= (get (.objects b) k) handle)) (set! k (+ k 1)))
-    (when (= k (len (.objects b))) (push! (field b objects) handle))
+  (let [(mut k) 0 w (.whole b)]
+    (while (and (< k (len (.objects w))) (!= (get (.objects w) k) handle)) (set! k (+ k 1)))
+    (when (= k (len (.objects w))) (push! (field w objects) handle))
     (while (<= (len (.data-names b)) k) (push! (.data-names b) (code/name! (.maker b) "a word of the data section" 0)))
     (tracked! b (cir/load-mem! (.f b) cop/T-I64 (cir/sym! (.f b) (get (.data-names b) k) 0) 0 8 false))))
 
@@ -355,14 +365,42 @@
 
 (defn stop! [(b (ptr Build)) (s Stop) (live (slice u64)) (code (slice u8)) (values (slice u32)) (registers (slice u32))] (-> u32)
   (let [f (.f b)
+        w (.whole b)
         heap (malloc-allocator)
-        bci (.bci s)
         (mut args) (ArrayList::new [u32] heap)
         (mut flags) (ArrayList::new [u32] heap)
-        first (len (.slots b))]
+        first (len (.frames w))]
     (for [i (range 0 (len values))]
       (push! (mut args) (get values i))
       (push! (mut flags) (get registers i)))
+    (show-callers! b (mut args))
+    (show! b (.bci s) (= (.kind s) JAVA) live (mut args))
+    ; The frame object HotSpot keeps a pc in, so it stays in the frame.
+    (push! (mut args) (.rescue w))
+    (while (< (len flags) (len args)) (push! (mut flags) (cast u32 cir/AF-SHOWN)))
+    (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (.register s) (.clobbers s) code (.result s))]
+      (when (.sees s) (cir/shim-sees! f call))
+      (cir-maps/site! (.maps b) call)
+      (push! (field w polls) (Poll :call call :first first :frames (- (len (.frames w)) first) :kind (.kind s) :callee (.callee s) :how (.how s)))
+      (free! (mut args))
+      (free! (mut flags))
+      call)))
+
+;;; What each caller was doing, the outermost first: the call it is at.
+(defn show-callers! [(b (ptr Build)) (args (mut (ArrayList u32)))] (-> void)
+  (when (inlined? b)
+    (let [c (.caller b)
+          (mut live) (live-at c (.call-at b))]
+      (show-callers! c (mut args))
+      (show! c (.call-at b) true (slice live) (mut args))
+      (free! (mut live)))))
+
+;;; What `b` is doing at `bci`, into `frames` and `slots`, and the values of it into `args`.
+(defn show! [(b (ptr Build)) (bci i64) (during bool) (live (slice u64)) (args (mut (ArrayList u32)))] (-> void)
+  (let [f (.f b)
+        w (.whole b)]
+    (push! (field w frames) (Frame :method (.handle (.method b)) :bci bci :during during :first (len (.slots w)) :locals (locals b)
+                                   :stack (depth b) :held (.held b)))
     (for [i (range 0 (top b))]
       (let [k (kind-at b i)
             want (or (>= i (locals b)) (bit-set? live i))
@@ -373,26 +411,12 @@
             (panic "local {} is wanted at {} but nothing is in it" i bci)
           (and want (value-kind? k))
             (do (push! (mut args) (cir/use-var! f (var-of b i k)))
-                (push! (mut flags) (cast u32 cir/AF-SHOWN))
-                (push! (field b slots) (Slot :kind (cast u8 k) :shown true)))
-          (or whole (and want (= k bc/HALF))) (push! (field b slots) (Slot :kind (cast u8 bc/HALF) :shown false))
-          :else (push! (field b slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false)))))
+                (push! (field w slots) (Slot :kind (cast u8 k) :shown true)))
+          (or whole (and want (= k bc/HALF))) (push! (field w slots) (Slot :kind (cast u8 bc/HALF) :shown false))
+          :else (push! (field w slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false)))))
     (for [k (range 0 (.held b))]
       (push! (mut args) (cir/use-var! f (.owner (get (.locks b) k))))
-      (push! (mut args) (.place (get (.locks b) k)))
-      (push! (mut flags) (cast u32 cir/AF-SHOWN))
-      (push! (mut flags) (cast u32 cir/AF-SHOWN)))
-    ; The frame object HotSpot keeps a pc in, so it stays in the frame.
-    (push! (mut args) (.rescue b))
-    (push! (mut flags) (cast u32 cir/AF-SHOWN))
-    (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (.register s) (.clobbers s) code (.result s))]
-      (when (.sees s) (cir/shim-sees! f call))
-      (cir-maps/site! (.maps b) call)
-      (push! (field b polls) (Poll :call call :bci bci :first first :locals (locals b) :stack (depth b) :held (.held b) :kind (.kind s)
-                                   :callee (.callee s) :how (.how s)))
-      (free! (mut args))
-      (free! (mut flags))
-      call)))
+      (push! (mut args) (.place (get (.locks b) k))))))
 
 (const NOTHING (: 255 u32))       ; the register of a call that gives nothing back
 

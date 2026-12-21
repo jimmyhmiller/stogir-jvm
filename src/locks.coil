@@ -7,6 +7,7 @@
 
 ;;; The next lock to be held.
 (defn hold! [(b (ptr Build)) (o u32)] (-> Lock)
+  (set! (.catches (.whole b)) true)
   (when (= (.held b) (len (.locks b)))
     (push! (field b locks) (Lock :owner (cir/new-var! (.f b) cop/T-I64) :place (cir/alloca! (.f b) 8 8))))
   (let [l (get (.locks b) (.held b))]

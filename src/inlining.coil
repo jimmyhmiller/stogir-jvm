@@ -1,0 +1,83 @@
+;;; What a call may go to, and what of that is inlined: about as C2 decides both.
+(module jvm.inlining)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "jvm.ask" :as ask)
+(import "jvm.link" :as link)
+(import "jvm.calls" :use [Site])
+(import "jvm.build" :use [Build inlined?])
+
+;;; A method a call may go to, if the receiver's class is `klass`, or whatever it is if
+;;; that is 0.
+(defstruct Way [(klass i64) (method i64)])
+
+;;; The ways a call goes, tried in order, and what if it is none of them: that cannot be,
+;;; it is left to the interpreter, which finds out what else comes, or it is called by its
+;;; class.
+(defstruct Plan [(ways (ArrayList Way)) (rest i64)])
+(const NEVER 0)
+(const TRAP 1)
+(const CALL 2)
+
+(const TYPE-CHECKED 6)          ; DeoptimizationReason.TypeCheckedInliningViolated
+
+(defn plan [(b (ptr Build)) (s (ptr Site))] (-> Plan)
+  (let [a (.asker b)
+        m (.handle (.method b))
+        c (.callee s)
+        (mut ways) (ArrayList::new [Way] (malloc-allocator))
+        (mut rest) NEVER]
+    (if (or (.static c) (or (= (.op s) 183) (.bound c)))
+        (push! (mut ways) (Way :klass 0 :method (.handle c)))
+        (let [only (if (= (.op s) 182) (ask/ask a ask/ONLY (.handle c) 0) -1)]
+          (if (>= only 0)
+              (push! (mut ways) (Way :klass 0 :method only))
+              (let [n (ask/ask a ask/RECEIVER m (* 8 (.at s)))
+                    others (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 1))      ; of a thousand, those not told of
+                    first (way a c m (.at s) 0)
+                    second (way a c m (.at s) 1)
+                    trusted (= (ask/ask a ask/LEFT m TYPE-CHECKED) 0)]
+                (set! rest CALL)
+                (cond (or (< (.method first) 0) (= n 0)) (do)
+                      (and (= n 1) (= others 0)) (do (push! (mut ways) first) (when trusted (set! rest TRAP)))
+                      (and (= n 2) (and (= others 0) (>= (.method second) 0)))
+                        (do (push! (mut ways) first) (push! (mut ways) second) (when trusted (set! rest TRAP)))
+                      (>= (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 4)) 900) (push! (mut ways) first)
+                      :else (do))))))
+    (Plan :ways ways :rest rest)))
+
+;;; That of the `k`-th most frequent class of receiver at instruction `at` of method `m`,
+;;; its method -1 if there is none.
+(defn way [(a (ptr ask/Asker)) (c link/Callee) (m i64) (at i64) (k i64)] (-> Way)
+  (let [t (ask/ask a ask/RECEIVER m (+ (* 8 at) (+ 2 k)))]
+    (if (< t 0)
+        (Way :klass 0 :method -1)
+        (Way :klass (ask/ask a ask/TYPE-FACT t 0) :method (ask/ask a ask/CONCRETE (.handle c) t)))))
+
+;;; Bytes of bytecode: what is always worth inlining, what is if it is called often, and how
+;;; much goes into one method (MaxInlineSize, FreqInlineSize, DesiredMethodLimit); how many
+;;; methods deep, and how often the same.
+(const SMALL 35)
+(const LARGE 325)
+(const LIMIT 8000)
+(const DEEPEST 15)
+(const OFTEN 100)
+
+;;; Whether `method`, called at `at` in `b`, is inlined.
+(defn inlined-there? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
+  (let [a (.asker b)
+        size (ask/ask a ask/CALLEE-FACT method 3)]
+    (cond (not (.inlining (.whole b))) false
+          (< size 0) false
+          (> (+ (.size (.whole b)) size) LIMIT) false
+          (or (> (deep b) DEEPEST) (> (times b method) 1)) false
+          (= (ask/ask a ask/CALLEE-FACT method 4) 1) true
+          :else (let [count (ask/ask a ask/EXECUTIONS (.handle (.method b)) at)]
+                  (cond (<= size 6) true
+                        (= count 0) false
+                        (<= size SMALL) true
+                        :else (and (<= size LARGE) (> count OFTEN)))))))
+
+(defn deep [(b (ptr Build))] (-> i64) (if (inlined? b) (+ 1 (deep (.caller b))) 0))
+(defn times [(b (ptr Build)) (method i64)] (-> i64)
+  (+ (if (= (.handle (.method b)) method) 1 0) (if (inlined? b) (times (.caller b) method) 0)))

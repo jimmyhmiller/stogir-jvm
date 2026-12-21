@@ -1,5 +1,6 @@
-;;; Calls of Java methods, as compiled code does them: straight to a method that is known,
-;;; or by the class of the receiver, through an inline cache that HotSpot keeps.
+;;; Calls of Java methods that are not inlined, as compiled code does them: straight to a
+;;; method that is known, or by the class of the receiver, through an inline cache that
+;;; HotSpot keeps.
 (module jvm.calls)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
@@ -40,50 +41,57 @@
 (defn from-word! [(b (ptr Build)) (k i64) (w u32)] (-> u32)
   (if (floating? (cast u8 k)) (op1! b cop/OP-BITCAST (type-of k) w 0) w))
 
-;;; The instructions that call. Whether the code goes on.
-(defn call! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
-  (let [callee (link/callee-at (.asker b) 0 (if (= op bc/INVOKEDYNAMIC) (bc/s4 (code-of b) (+ at 1)) (bc/u2 (code-of b) (+ at 1))) op)]
-    (cond (not (.known callee)) (do (trap! b at (.unresolved-trap (.vm b))) false)
-          :else (known-call! b at op callee))))
+;;; A call as it is to be made: the instruction, the method it names, what that takes, the
+;;; first a receiver if it has one, and the values, which are on the stack still.
+(defstruct Site [(at i64) (op i64) (callee link/Callee) (kinds (ArrayList u8)) (result i64) (values (ArrayList u32))])
 
-(defn known-call! [(b (ptr Build)) (at i64) (op i64) (callee link/Callee)] (-> bool)
-  (let [heap (malloc-allocator)
-        static (.static callee)
+;;; That of the instruction at `at`, its receiver not null.
+(defn site! [(b (ptr Build)) (at i64) (op i64) (callee link/Callee)] (-> Site)
+  (let [static (.static callee)
         (mut s) (link/signature (.asker b) (.handle callee) (not static))
-        arguments (slice (.arguments s))
-        all (len arguments)
-        extra (!= (.appendix callee) -1)
-        n (if extra (- all 1) all)                               ; those on the stack
-        how (cond static STATIC (or (= op 183) (.bound callee)) SPECIAL (= op 185) INTERFACE :else VIRTUAL)
+        all (len (.arguments s))
+        n (if (= (.appendix callee) -1) all (- all 1))           ; those on the stack
+        (mut values) (ArrayList::new [u32] (malloc-allocator))]
+    (when (or (not static) (= op 182)) (not-null! b at (peek b (- n 1) bc/OBJECT)))
+    (for [i (range 0 n)] (push! (mut values) (peek b (- n (+ i 1)) (cast i64 (get (.arguments s) i)))))
+    (when (< n all) (push! (mut values) (object! b (.appendix callee))))
+    (Site :at at :op op :callee callee :kinds (.arguments s) :result (.result s) :values values)))
+
+(defn free-site! [(s (ptr Site))] (-> void)
+  (free! (field s kinds))
+  (free! (field s values)))
+
+;;; The arguments off the stack: from here on the call is being done.
+(defn begun! [(b (ptr Build)) (s (ptr Site))] (-> void)
+  (let [n (if (= (.appendix (.callee s)) -1) (len (.kinds s)) (- (len (.kinds s)) 1))]
+    (for [i (range 0 n)] (take! b (cast i64 (get (.kinds s) (- n (+ i 1))))))))
+
+;;; The call of method `handle`, by `how` (STATIC ...): what it returns, none if nothing.
+(defn java-call! [(b (ptr Build)) (s (ptr Site)) (handle i64) (how i64)] (-> u32)
+  (let [heap (malloc-allocator)
         by-class (or (= how VIRTUAL) (= how INTERFACE))
         (mut values) (ArrayList::new [u32] heap)
         (mut registers) (ArrayList::new [u32] heap)
         (mut code) (ArrayList::new [u8] heap)]
-    (when (or (not static) (= op 182)) (not-null! b at (peek b (- n 1) bc/OBJECT)))
-    (for [i (range 0 all)]
-      (let [k (cast i64 (get arguments i))
-            place (place-of arguments i)
-            v (if (= i n) (object! b (.appendix callee)) (word! b k (peek b (- n (+ i 1)) k)))]
+    (for [i (range 0 (len (.kinds s)))]
+      (let [k (cast i64 (get (.kinds s) i))
+            place (place-of (slice (.kinds s)) i)
+            v (word! b k (get (.values s) i))]
         (push! (mut values) (if (cir/af-stacked? place) (as-word! b k v) v))
         (push! (mut registers) place)))
-    (for [i (range 0 n)] (take! b (cast i64 (get arguments (- n (+ i 1))))))
-    (when (not (.nothing callee))
-      (when by-class (a64/parts! (mut code) (: 9 u32) (cast u64 (.no-klass (.vm b))) 3))
-      (a64/bl! (mut code))
-      (a64/nop! (mut code))
-      (a64/word! (mut code) (: 0xF280001F u32))                    ; movk xzr, #0, for HotSpot to write in
-      (a64/word! (mut code) (: 0xF280001F u32))
-      (let [(mut live) (live-at b at)
-            k (.result s)
-            v (stop! b (Stop :bci at :kind JAVA :clobbers (all-lost) :sees false :callee (.handle callee) :how how
-                             :result (cond (= k bc/VOID) cop/T-VOID (= k bc/INT) cop/T-I64 :else (type-of k))
-                             :register (cond (= k bc/VOID) NOTHING (floating? (cast u8 k)) (: 32 u32) :else (: 0 u32)))
-                     (slice live) (slice code) (slice values) (slice registers))]
-        (when (!= k bc/VOID)
-          (give! b k (cond (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (tracked! b v) :else v)))
-        (free! (mut live))))
-    (free! (mut (.arguments s)))
-    (free! (mut values))
-    (free! (mut registers))
-    (free! (mut code))
-    true))
+    (when by-class (a64/parts! (mut code) (: 9 u32) (cast u64 (.no-klass (.vm b))) 3))
+    (a64/bl! (mut code))
+    (a64/nop! (mut code))
+    (a64/word! (mut code) (: 0xF280001F u32))                      ; movk xzr, #0, for HotSpot to write in
+    (a64/word! (mut code) (: 0xF280001F u32))
+    (let [(mut live) (live-at b (.at s))
+          k (.result s)
+          v (stop! b (Stop :bci (.at s) :kind JAVA :clobbers (all-lost) :sees false :callee handle :how how
+                           :result (cond (= k bc/VOID) cop/T-VOID (= k bc/INT) cop/T-I64 :else (type-of k))
+                           :register (cond (= k bc/VOID) NOTHING (floating? (cast u8 k)) (: 32 u32) :else (: 0 u32)))
+                   (slice live) (slice code) (slice values) (slice registers))]
+      (free! (mut live))
+      (free! (mut values))
+      (free! (mut registers))
+      (free! (mut code))
+      (cond (= k bc/VOID) (cir/none) (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (tracked! b v) :else v))))

@@ -240,7 +240,7 @@
 ;;; getstatic and getfield, putstatic and putfield, of a field that is known. Whether the
 ;;; code goes on after it.
 (defn field! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
-  (let [x (link/field-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)]
+  (let [x (link/field-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) op)]
     (if (not (.known x))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
         (do (cond (= op bc/GETSTATIC) (if (= (.constant x) 0)
@@ -345,7 +345,7 @@
 
 ;;; new. Whether the code goes on.
 (defn new! [(b (ptr Build)) (at i64)] (-> bool)
-  (let [t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) bc/NEW)]
+  (let [t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) bc/NEW)]
     (if (or (not (.known t)) (= (.size t) 0))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
         (let [f (.f b)
@@ -386,7 +386,7 @@
       (let [k (get [0 3 5 7 1 2 4 6] (- (bc/u1 (code-of b) (+ at 1)) 4))]
         (new-array! b at (link/primitive-array (.asker b) k) k)
         true)
-      (let [t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)]
+      (let [t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) op)]
         (if (.known t)
             (do (new-array! b at (link/array-of (.asker b) t) bc/OBJECT) true)
             (do (trap! b at (.unresolved-trap (.vm b))) false)))))
@@ -394,7 +394,7 @@
 ;;; multianewarray: the VM's, with the lengths in the frame.
 (defn arrays! [(b (ptr Build)) (at i64)] (-> bool)
   (let [f (.f b)
-        t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) bc/MULTIANEWARRAY)
+        t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) bc/MULTIANEWARRAY)
         n (bc/u1 (code-of b) (+ at 3))]
     (if (not (.known t))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
@@ -480,7 +480,7 @@
 ;;; checkcast (192) and instanceof (193). Whether the code goes on.
 (defn cast! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
   (let [f (.f b)
-        t (link/type-at (.asker b) 0 (bc/u2 (code-of b) (+ at 1)) op)
+        t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) op)
         o (peek b 0 bc/OBJECT)
         on (cir/new-block! f)
         some (cir/new-block! f)

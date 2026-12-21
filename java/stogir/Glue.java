@@ -41,6 +41,7 @@ import jdk.vm.ci.meta.JavaField;
 import jdk.vm.ci.meta.JavaKind;
 import jdk.vm.ci.meta.JavaMethod;
 import jdk.vm.ci.meta.JavaType;
+import jdk.vm.ci.meta.JavaTypeProfile;
 import jdk.vm.ci.meta.JavaValue;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.ResolvedJavaType;
@@ -119,6 +120,7 @@ public final class Glue extends JVMCIServiceLocator {
         final HotSpotCompilationRequest request;
         final HotSpotVMConfigStore config;
         final List<Object> handles = new ArrayList<>();
+        final java.util.HashMap<Object, Integer> numbers = new java.util.HashMap<>();
         String reason = "declined";
         boolean retry;
 
@@ -126,7 +128,7 @@ public final class Glue extends JVMCIServiceLocator {
             this.runtime = runtime;
             this.request = request;
             this.config = runtime.getConfigStore();
-            handles.add(request.getMethod());
+            handle(request.getMethod());
         }
 
         HotSpotResolvedJavaMethod method(long h) { return (HotSpotResolvedJavaMethod) handles.get((int) h); }
@@ -135,7 +137,9 @@ public final class Glue extends JVMCIServiceLocator {
         static final int ENTRY_BCI = 1, MAX_LOCALS = 2, MAX_STACK = 3, IS_STATIC = 4, HANDLERS = 5, ID = 6, SYNCHRONIZED = 7,
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
-            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26;
+            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31;
+        final Assumptions assumptions = new Assumptions();
+        final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7;
 
@@ -219,7 +223,49 @@ public final class Glue extends JVMCIServiceLocator {
                     case 0: return method(a).canBeStaticallyBound() ? 1 : 0;
                     case 1: return method(a).isStatic() ? 1 : 0;
                     case 2: return method(a).isJavaLangObjectInit() ? 1 : 0;
+                    // How much bytecode it is, or -1 if it is not to be inlined; whether it should be.
+                    case 3: {
+                        HotSpotResolvedJavaMethod m = method(a);
+                        return m.isNative() || m.isAbstract() || !m.getDeclaringClass().isLinked() || !m.canBeInlined() ? -1 : m.getCodeSize();
+                    }
+                    case 4: return method(a).shouldBeInlined() ? 1 : 0;
                     default: throw new IllegalArgumentException("no fact " + b + " of a method that is called");
+                }
+                // The one method a call of a can go to as classes are now, or -1. When that
+                // changes, HotSpot throws the code away.
+                case ONLY: {
+                    HotSpotResolvedJavaMethod m = method(a);
+                    Assumptions.AssumptionResult<ResolvedJavaMethod> r = m.getDeclaringClass().findUniqueConcreteMethod(m);
+                    if (r == null || !r.canRecordTo(assumptions)) return -1;
+                    r.recordTo(assumptions);
+                    return handle(r.getResult());
+                }
+                // Of the receivers at a call (b >> 3) in a, seen by the interpreter: how many
+                // classes it has; how many of a thousand were of others; the first class and the
+                // second, -1 if there is none; how many of a thousand were of the first.
+                case RECEIVER: {
+                    JavaTypeProfile p = method(a).getProfilingInfo().getTypeProfile((int) (b >> 3));
+                    JavaTypeProfile.ProfiledType[] types = p == null ? new JavaTypeProfile.ProfiledType[0] : p.getTypes();
+                    switch ((int) (b & 7)) {
+                        case 0: return types.length;
+                        case 1: return p == null ? 1000 : (long) Math.ceil(p.getNotRecordedProbability() * 1000);
+                        case 2: return types.length > 0 ? handle(types[0].getType()) : -1;
+                        case 3: return types.length > 1 ? handle(types[1].getType()) : -1;
+                        case 4: return types.length > 0 ? (long) (types[0].getProbability() * 1000) : 0;
+                        default: throw new IllegalArgumentException("no fact " + (b & 7) + " of a receiver");
+                    }
+                }
+                // What a call of a does if the receiver is of just class b, or -1.
+                case CONCRETE: {
+                    ResolvedJavaMethod m = ((ResolvedJavaType) handles.get((int) b)).resolveConcreteMethod(method(a), method(0).getDeclaringClass());
+                    return m == null || m.isAbstract() ? -1 : handle(m);
+                }
+                // How often instruction b of a was done, as far as the interpreter counted; -1 if it did not.
+                case EXECUTIONS: return method(a).getProfilingInfo().getExecutionCount((int) b);
+                // Method a goes into the code (b 0); how many did (1).
+                case INLINED: {
+                    if (b == 0) inlined.add(method(a));
+                    return inlined.size();
                 }
                 // What call b in a passes after what the bytecode does, or -1 for nothing.
                 case APPENDIX: {
@@ -267,8 +313,8 @@ public final class Glue extends JVMCIServiceLocator {
 
         /** The number of `o`, the same each time for the same. */
         long handle(Object o) {
-            int i = handles.indexOf(o);
-            if (i >= 0) return i;
+            Integer i = numbers.putIfAbsent(o, handles.size());
+            if (i != null) return i;
             handles.add(o);
             return handles.size() - 1;
         }
@@ -360,8 +406,10 @@ public final class Glue extends JVMCIServiceLocator {
                     throw new RuntimeException(e);
                 }
             }
+            List<ResolvedJavaMethod> methods = new ArrayList<>(List.of(m));
+            for (ResolvedJavaMethod x : inlined) if (!x.equals(m)) methods.add(x);
             HotSpotCompiledNmethod nm = new HotSpotCompiledNmethod(m.format("%H.%n"), code, code.length, all.toArray(new Site[0]),
-                new Assumptions.Assumption[0], new ResolvedJavaMethod[] {m}, new HotSpotCompiledCode.Comment[0], data, 16,
+                assumptions.toArray(), methods.toArray(new ResolvedJavaMethod[0]), new HotSpotCompiledCode.Comment[0], data, 16,
                 dataPatches.toArray(new DataPatch[0]), false, frameSize,
                 rescue < 0 ? null : StackSlot.get(kindOf(JavaKind.Long), rescue, false), m, request.getEntryBCI(), request.getId(),
                 request.getJvmciEnv(), false);

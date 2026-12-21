@@ -1,0 +1,74 @@
+;;; A Java method as the compile reads it: its code and what HotSpot says of it.
+(module jvm.method)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
+(import "jvm.link" :as link)
+
+;;; What a method is to the compile: its code, the kinds of its arguments (a receiver is
+;;; the first), what it returns (bc/VOID for nothing) and how a narrow int it returns is
+;;; made one.
+(defstruct Method
+  [(handle i64)
+   (code bc/Bytecode)
+   (arguments (ArrayList u8))
+   (result i64)
+   (narrow u8)              ; Z, B, C or S, or 0
+   (static bool)
+   (constructor bool)
+   (locked i64)             ; of a synchronized one: 1 for its receiver, 2 for its class; or 0
+   (holder i64)             ; that class, by its handle
+   (constants (ArrayList Constant))
+   (handlers (ArrayList Handler))])
+
+;;; An exception handler: the instructions it is for, and where it is.
+(defstruct Handler [(start i64) (end i64) (target i64)])
+
+;;; An entry of the constant pool that ldc loads: its kind, as JavaKind numbers them (-1
+;;; for one that is not known yet), and its bits; of a reference, its handle.
+(defstruct Constant [(index i64) (kind i64) (bits u64)])
+
+(defn constant-at [(m (ptr Method)) (index i64)] (-> Constant)
+  (let [(mut found) (Constant :index index :kind -2 :bits 0)]
+    (for [c (.constants m)] (when (= (.index c) index) (set! found c)))
+    (when (= (.kind found) -2) (panic "ldc of entry {}, which nobody looked up" index))
+    found))
+
+(defn method-of [(a (ptr ask/Asker)) (h i64)] (-> Method)
+  (let [heap (malloc-allocator)
+        static (= (ask/ask a ask/IS-STATIC h 0) 1)
+        s (link/signature a h (not static))
+        (mut m) (Method
+                  :handle h
+                  :code (bc/Bytecode :bytes (ask/bytes a ask/CODE h) :locals (ask/ask a ask/MAX-LOCALS h 0) :stack (ask/ask a ask/MAX-STACK h 0))
+                  :arguments (.arguments s) :result (.result s) :narrow (.narrow s) :static static
+                  :constructor (= (ask/ask a ask/METHOD-FACT h 0) 1)
+                  :locked (if (= (ask/ask a ask/SYNCHRONIZED h 0) 0) 0 (if static 2 1)) :holder (ask/ask a ask/METHOD-FACT h 1)
+                  :constants (ArrayList::new [Constant] heap) :handlers (ArrayList::new [Handler] heap))]
+    (for [k (range 0 (ask/ask a ask/HANDLERS h 0))]
+      (push! (mut (.handlers m)) (Handler :start (ask/ask a ask/HANDLER-FACT h (* 4 k)) :end (ask/ask a ask/HANDLER-FACT h (+ (* 4 k) 1))
+                                                :target (ask/ask a ask/HANDLER-FACT h (+ (* 4 k) 2)))))
+    ; Each constant ldc loads, looked up now.
+    (let [c (p/cast (ptr bc/Bytecode) (field m code)) (mut at) 0]
+      (while (< at (len (.bytes c)))
+        (let [op (bc/u1 c at)]
+          (when (or (= op bc/LDC) (= op bc/LDC-W) (= op bc/LDC2-W))
+            (push! (mut (.constants m)) (constant a h (if (= op bc/LDC) (bc/u1 c (+ at 1)) (bc/u2 c (+ at 1))))))
+          (set! at (bc/next-at c at)))))
+    m))
+
+(defn constant [(a (ptr ask/Asker)) (h i64) (index i64)] (-> Constant)
+  (let [kind (ask/ask a ask/CONSTANT-KIND h index)]
+    (if (>= kind 0)
+        (Constant :index index :kind kind :bits (p/cast u64 (ask/ask a ask/CONSTANT-BITS h index)))
+        (let [x (ask/ask a ask/CONSTANT-OBJECT h index)]
+          (Constant :index index :kind (if (< x 0) -1 bc/OBJECT) :bits (p/cast u64 x))))))
+
+(defn free-method! [(m (ptr Method))] (-> void)
+  (free! (field (field m code) bytes))
+  (free! (field m arguments))
+  (free! (field m constants))
+  (free! (field m handlers)))
+
