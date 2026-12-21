@@ -69,7 +69,7 @@ loops that the backend finds counted is one option.
   - Timing was neutral overall.
   - It costs gemver and atax about 1.2x in instructions: a vectorized `i*j % n` stays
     scalar once proven non-negative. The general-optimizations session has the
-    diagnosis, and I asked them to fix it; see below.
+    diagnosis and an uncommitted fix; see below.
 - `3c1b116`: AGAIN, AF-CHANGED and map value 5. These keep references in registers
   over calls that see registers.
   - Suite PASS.
@@ -83,11 +83,14 @@ loops that the backend finds counted is one option.
   `backend/nodes.ir` renumbers the nodes after it. That changed the code of pifft
   and miniGMG (ldrsw vs ldr + add sxtw), so some choice breaks equal costs on node
   numbers. AGAIN was put last to avoid it. Find the pass; it makes results depend
-  on file order.
-- **gemver/atax regression** from `dc8e788`. The general-optimizations session
-  (worktree `.worktrees/parity`) diagnosed it: once the SREM becomes a UREM it is
-  widened to 64 bits, and `vectors.pass` has only 32-bit unsigned magic. I asked
-  them to take it.
+  on file order. Also recorded in parity's handoff.md (next steps, item 7) and in
+  the `coil-stogir-declarative` pad (cell `backend-tie-on-node-kind`). Nobody has
+  started on it.
+- **gemver/atax regression** from `dc8e788`. It is fixed, but not committed, in the
+  general-optimizations worktree `.worktrees/parity`: `unsigned-of` in
+  `backend/ranges.pass` keeps an unsigned remainder 32-bit when its range fits, so
+  the vectorizer can do it. Its test is `small-remainders` in `tests/optimized.coil`.
+  Take it onto jit-support once it is committed.
 - **CIR can't return to a half-written block.** `set-block!` starts a new instruction
   range, so an unended block loses what it held. stogir-jvm now queues blocks
   (`Unwritten`, written at the end of each block). Ideally the CIR builder would
