@@ -27,6 +27,7 @@
 (const TRAP 10)
 (const ARRAY-BASE 11)
 (const ARRAY-SCALE 12)
+(const LEFT 13)
 (const CODE 1)
 (const SIGNATURE 2)
 (const NAME 3)

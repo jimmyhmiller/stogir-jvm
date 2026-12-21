@@ -111,7 +111,7 @@ public final class Glue extends JVMCIServiceLocator {
 
         // What the compiler asks, by number (src/glue.coil).
         static final int ENTRY_BCI = 1, MAX_LOCALS = 2, MAX_STACK = 3, IS_STATIC = 4, HANDLERS = 5, ID = 6, SYNCHRONIZED = 7,
-            CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12;
+            CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13;
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7;
 
@@ -139,6 +139,8 @@ public final class Glue extends JVMCIServiceLocator {
                 // Where the elements of an array of kind a begin, and how far apart they are.
                 case ARRAY_BASE: return runtime.getHostJVMCIBackend().getMetaAccess().getArrayBaseOffset(JavaKind.values()[(int) a]);
                 case ARRAY_SCALE: return runtime.getHostJVMCIBackend().getMetaAccess().getArrayIndexScale(JavaKind.values()[(int) a]);
+                // How often method a's compiled code went back to the interpreter for reason b.
+                case LEFT: return method(a).getProfilingInfo().getDeoptimizationCount(DeoptimizationReason.values()[(int) b]);
                 default: throw new IllegalArgumentException("no question " + what);
             }
         }

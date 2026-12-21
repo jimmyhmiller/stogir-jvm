@@ -15,6 +15,7 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native.cir-maps" :as cir-maps)
+(import "native.cir-rounds" :as cir-rounds)
 (import "native-backend.jit.loops" :as loops)
 (import "native-backend.jit.rounds" :as rounds)
 (import "jvm.bytecode" :as bc)
@@ -53,6 +54,7 @@
 (defstruct Vm
   [(polling-page i64) (pending i64) (uncommon u64)
    (null-trap i64) (range-trap i64) (zero-trap i64) (unhandled-trap i64)
+   (loop-trap i64)                 ; at a loop, for what a round of it would have; 0 to test nothing there
    (length-offset i64) (bases (ArrayList i64)) (scales (ArrayList i64)) (oop-shift i64) (oop-base i64)])
 
 ;;; A block to write: an edge from `from` to `to` (go!), or if `from` is -2 the outer head
@@ -62,6 +64,7 @@
 (defstruct Build
   [(f (ptr cir/Func))
    (maps (ptr cir-maps/Maps))
+   (tests (ptr cir-rounds/Rounds)) ; the loops left at their heads if a round would go wrong
    (method (ptr Method))
    (vm Vm)
    (leaders (ArrayList bool))
@@ -190,6 +193,7 @@
 (const READS (: 1 u32))
 (const WRITES (: 2 u32))
 (const KEPT (: 4 u32))
+(const THERE (: 8 u32))         ; an array that is not null has a length, whatever was tested
 
 (defn certified! [(b (ptr Build)) (v u32) (group u32) (bytes i64) (grants u32)] (-> u32)
   (cir/access! (.f b) v HEAP group (: 0 u32) (cast u32 bytes) grants)
@@ -197,7 +201,7 @@
 
 (defn length! [(b (ptr Build)) (a u32)] (-> u32)
   (op1! b cop/OP-TRUNC cop/T-I32
-        (certified! b (cir/load-mem! (.f b) cop/T-I64 a (.length-offset (.vm b)) 4 true) LENGTHS 4 (| READS KEPT)) 0))
+        (certified! b (cir/load-mem! (.f b) cop/T-I64 a (.length-offset (.vm b)) 4 true) LENGTHS 4 (| READS (| KEPT THERE))) 0))
 
 ;;; Element `p` of an array of kind `e`, `bytes` of it, read.
 (defn element-load! [(b (ptr Build)) (ty i64) (p u32) (bytes i64) (signed bool) (e i64)] (-> u32)
@@ -555,13 +559,22 @@
         (push! (field b unwritten) (Unwritten :block (.outer r) :from -2 :to bci))))
     (get (.rounds b) k)))
 
+;;; The outer head of the loop at `bci`: from it, too, the interpreter can go on there.
+(defn write-head! [(b (ptr Build)) (r rounds/Rounds) (bci i64)] (-> void)
+  (if (= (.loop-trap (.vm b)) 0)
+      (rounds/enter! (.f b) r BUDGET)
+      (let [leave (rounds/enter-or-leave! (.f b) r BUDGET)]
+        (cir/set-block! (.f b) leave)
+        (trap! b bci (.loop-trap (.vm b)))
+        (cir-rounds/loop! (.tests b) (.outer r) (.inner r) leave BUDGET))))
+
 ;;; The blocks made and not yet written, now that none is half written.
 (defn write-unwritten! [(b (ptr Build))] (-> void)
   (while (> (len (.unwritten b)) 0)
     (let [u (get (.unwritten b) (- (len (.unwritten b)) 1))]
       (pop! (field b unwritten))
       (if (= (.from u) -2)
-          (rounds/enter! (.f b) (get (.rounds b) (block-of b (.to u))) BUDGET)
+          (write-head! b (get (.rounds b) (block-of b (.to u))) (.to u))
           (do (cir/set-block! (.f b) (.block u))
               (go! b (.from u) (.to u)))))))
 
@@ -847,7 +860,7 @@
       (if (or (= (cast i64 k) bc/FLOAT) (= (cast i64 k) bc/DOUBLE)) (set! floats (+ floats 1)) (set! ints (+ ints 1))))
     (and (<= ints 7) (<= floats 8))))
 
-(defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (m (ptr Method)) (vm Vm)] (-> Build)
+(defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (tests (ptr cir-rounds/Rounds)) (m (ptr Method)) (vm Vm)] (-> Build)
   (let [heap (malloc-allocator)
         c (field m code)
         n (len (.bytes c))
@@ -855,7 +868,7 @@
         (mut leaders) (bc/leaders c)
         (mut block-at) (ArrayList::new [i64] heap)
         method-loops (loops-of c (mut leaders) (mut block-at))
-        (mut b) (Build :f f :maps maps :method m :vm vm
+        (mut b) (Build :f f :maps maps :tests tests :method m :vm vm
                        :leaders leaders
                        :blocks (ArrayList::new [u32] heap) :entered (ArrayList::new [u8] heap)
                        :depths (ArrayList::new [i64] heap) :live (ArrayList::new [u64] heap)

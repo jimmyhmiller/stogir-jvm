@@ -16,6 +16,7 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native.cir-maps" :as cir-maps)
+(import "native.cir-rounds" :as cir-rounds)
 (import "native-backend.cir-write" :as cir-write)
 (import "native.asm" :as asm)
 (import "native-backend.machine" :as machine)
@@ -82,6 +83,8 @@
                 :uncommon (p/cast u64 (ask/needed a ask/FIELD "CompilerToVM::Data::SharedRuntime_deopt_blob_uncommon_trap"))
                 :null-trap (ask/ask a ask/TRAP 1 0) :range-trap (ask/ask a ask/TRAP 2 0)
                 :zero-trap (ask/ask a ask/TRAP 11 0) :unhandled-trap (ask/ask a ask/TRAP 8 0)
+                ; LoopLimitCheck, the code not to be entered again; and once that came, no more.
+                :loop-trap (if (> (ask/ask a ask/LEFT 0 13) 0) 0 (ask/ask a ask/TRAP 13 2))
                 :length-offset (- (get bases 4) 4) :bases bases :scales scales
                 :oop-shift (if compressed (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_oop_shift") -1)
                 :oop-base (if compressed (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_oop_base") 0))))
@@ -333,7 +336,7 @@
       (sync/Mutex::unlock! (field c lock))
       r)))
 
-;;; STOGIR_JVM_CIR: print each method's CIR, as it is before it is finished.
+;;; STOGIR_JVM_CIR: print each method's CIR, before it is finished and once its loops are done.
 (extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
 (defn show! [(f (ptr cir/Func))] (-> void)
   (when (!= (p/cast u64 (getenv c"STOGIR_JVM_CIR")) 0)
@@ -349,7 +352,8 @@
               (mut func) (cir/Func::new)
               f (p/cast (ptr cir/Func) (mut func))
               maps (code/mapping! maker f 2)
-              (mut b) (compile/build f maps (mut m) (compile-vm a vm))]
+              tests (code/tests! maker f)
+              (mut b) (compile/build f maps tests (mut m) (compile-vm a vm))]
           (compile/begin! (mut b))
           (barrier! (mut b) vm (.here c))
           (let [made (compile/body! (mut b))
@@ -357,6 +361,10 @@
                       (do (ask/named a ask/DECLINE (.reason b)) 0)
                       (do (show! f)
                           (cir/finish! f)
+                          (cir-rounds/lower! tests)
+                          ; Two references that meet are one that has to be found as well.
+                          (cir-maps/params! maps)
+                          (show! f)
                           (let [out (code/compile! maker f 2)
                                 (mut table) (code/table! maker f out)
                                 (mut words) (result (mut b) vm out (mut table) (p/cast u64 (p/cast (ptr i8) (fnptr-of unhandled))))
