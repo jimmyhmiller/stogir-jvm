@@ -1,0 +1,180 @@
+;;; Java bytecode as the compiler reads it: where each instruction is and what it does to
+;;; the kinds of the locals and of the stack, slot by slot, as the verifier sees them.
+(module jvm.bytecode)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+;;; Kinds, numbered as JVMCI's JavaKind is, which the glue reads them as. A long or a
+;;; double is two slots, the second HALF.
+(const INT 4)
+(const FLOAT 5)
+(const LONG 6)
+(const DOUBLE 7)
+(const OBJECT 8)
+(const VOID 9)
+(const ILLEGAL 10)
+(const HALF 11)
+
+(defn wide? [(k i64)] (-> bool) (or (= k LONG) (= k DOUBLE)))
+(defn slots [(k i64)] (-> i64) (if (wide? k) 2 1))
+;;; Of a kind, its place among the variables: there are five of each local and stack slot.
+(defn which [(k i64)] (-> i64) (- k INT))
+
+(defstruct Bytecode [(bytes (ArrayList u8)) (locals i64) (stack i64)])
+
+(defn u1 [(c (ptr Bytecode)) (at i64)] (-> i64) (cast i64 (get (.bytes c) at)))
+(defn s1 [(c (ptr Bytecode)) (at i64)] (-> i64) (let [x (u1 c at)] (if (>= x 128) (- x 256) x)))
+(defn u2 [(c (ptr Bytecode)) (at i64)] (-> i64) (+ (* (u1 c at) 256) (u1 c (+ at 1))))
+(defn s2 [(c (ptr Bytecode)) (at i64)] (-> i64) (let [x (u2 c at)] (if (>= x 32768) (- x 65536) x)))
+(defn s4 [(c (ptr Bytecode)) (at i64)] (-> i64)
+  (let [x (+ (* (u2 c at) 65536) (u2 c (+ at 2)))] (if (>= x 2147483648) (- x 4294967296) x)))
+
+;;; The opcodes there are names for here.
+(const NOP 0)
+(const ACONST-NULL 1)
+(const ICONST-M1 2)
+(const ICONST-5 8)
+(const LCONST-0 9)
+(const LCONST-1 10)
+(const FCONST-0 11)
+(const FCONST-2 13)
+(const DCONST-0 14)
+(const DCONST-1 15)
+(const BIPUSH 16)
+(const SIPUSH 17)
+(const LDC 18)
+(const LDC-W 19)
+(const LDC2-W 20)
+(const ILOAD 21)
+(const ALOAD 25)
+(const ILOAD-0 26)
+(const ALOAD-3 45)
+(const IALOAD 46)
+(const SALOAD 53)
+(const ISTORE 54)
+(const ASTORE 58)
+(const ISTORE-0 59)
+(const ASTORE-3 78)
+(const IASTORE 79)
+(const SASTORE 86)
+(const POP 87)
+(const POP2 88)
+(const DUP 89)
+(const DUP-X1 90)
+(const DUP-X2 91)
+(const DUP2 92)
+(const DUP2-X1 93)
+(const DUP2-X2 94)
+(const SWAP 95)
+(const IADD 96)
+(const DREM 115)
+(const INEG 116)
+(const DNEG 119)
+(const ISHL 120)
+(const LXOR 131)
+(const IINC 132)
+(const I2L 133)
+(const I2S 147)
+(const LCMP 148)
+(const DCMPG 152)
+(const IFEQ 153)
+(const IFLE 158)
+(const IF-ICMPEQ 159)
+(const IF-ACMPNE 166)
+(const GOTO 167)
+(const JSR 168)
+(const RET 169)
+(const TABLESWITCH 170)
+(const LOOKUPSWITCH 171)
+(const IRETURN 172)
+(const ARETURN 176)
+(const RETURN 177)
+(const GETSTATIC 178)
+(const INVOKEDYNAMIC 186)
+(const NEW 187)
+(const WIDE 196)
+(const MULTIANEWARRAY 197)
+(const IFNULL 198)
+(const IFNONNULL 199)
+(const GOTO-W 200)
+(const JSR-W 201)
+
+;;; Where the next instruction after the one at `at` begins.
+(defn next-at [(c (ptr Bytecode)) (at i64)] (-> i64)
+  (let [op (u1 c at)]
+    (cond
+      (= op TABLESWITCH)
+        (let [base (+ at 1 (% (- 4 (% (+ at 1) 4)) 4)) low (s4 c (+ base 4)) high (s4 c (+ base 8))]
+          (+ base 12 (* 4 (+ (- high low) 1))))
+      (= op LOOKUPSWITCH)
+        (let [base (+ at 1 (% (- 4 (% (+ at 1) 4)) 4)) n (s4 c (+ base 4))]
+          (+ base 8 (* 8 n)))
+      (= op WIDE) (+ at (if (= (u1 c (+ at 1)) IINC) 6 4))
+      :else (+ at (length-of op)))))
+
+(defn length-of [(op i64)] (-> i64)
+  (cond
+    (or (= op BIPUSH) (= op LDC) (and (>= op ILOAD) (<= op ALOAD)) (and (>= op ISTORE) (<= op ASTORE)) (= op RET) (= op 188)) 2
+    (or (= op SIPUSH) (= op LDC-W) (= op LDC2-W) (= op IINC) (and (>= op IFEQ) (<= op JSR)) (and (>= op GETSTATIC) (<= op 184))
+        (= op NEW) (= op 189) (= op 192) (= op 193) (= op IFNULL) (= op IFNONNULL)) 3
+    (= op MULTIANEWARRAY) 4
+    (or (= op 185) (= op INVOKEDYNAMIC) (= op GOTO-W) (= op JSR-W)) 5
+    (or (<= op 15) (and (>= op 26) (<= op 53)) (and (>= op 59) (<= op 131)) (and (>= op 133) (<= op 152))
+        (and (>= op IRETURN) (<= op RETURN)) (= op 190) (= op 191) (= op 194) (= op 195)) 1
+    :else (panic "no Java opcode {}" op)))
+
+(defn branch? [(op i64)] (-> bool)
+  (or (and (>= op IFEQ) (<= op GOTO)) (= op IFNULL) (= op IFNONNULL) (= op GOTO-W)))
+(defn ends? [(op i64)] (-> bool)
+  (or (= op GOTO) (= op GOTO-W) (= op TABLESWITCH) (= op LOOKUPSWITCH) (and (>= op IRETURN) (<= op RETURN)) (= op 191)))
+(defn target [(c (ptr Bytecode)) (at i64)] (-> i64)
+  (+ at (if (= (u1 c at) GOTO-W) (s4 c (+ at 1)) (s2 c (+ at 1)))))
+
+;;; Where switch `at` goes: its default first, then each case, in pairs of value and target.
+(defn switch-targets [(c (ptr Bytecode)) (at i64) (out (ptr (ArrayList i64)))] (-> void)
+  (let [base (+ at 1 (% (- 4 (% (+ at 1) 4)) 4))]
+    (clear! out)
+    (push! out (+ at (s4 c base)))
+    (if (= (u1 c at) TABLESWITCH)
+        (let [low (s4 c (+ base 4)) high (s4 c (+ base 8))]
+          (for [k (range 0 (+ (- high low) 1))]
+            (push! out (+ low k))
+            (push! out (+ at (s4 c (+ base 12 (* 4 k)))))))
+        (for [k (range 0 (s4 c (+ base 4)))]
+          (push! out (s4 c (+ base 8 (* 8 k))))
+          (push! out (+ at (s4 c (+ base 12 (* 8 k)))))))))
+
+;;; Where blocks begin: at 0, at each target, and after what branches or ends.
+(defn leaders [(c (ptr Bytecode))] (-> (ArrayList bool))
+  (let [n (len (.bytes c))
+        (mut lead) (ArrayList::new [bool] (malloc-allocator))
+        (mut targets) (ArrayList::new [i64] (malloc-allocator))
+        (mut at) 0]
+    (extend-zeroed! (mut lead) (+ n 1))
+    (set! (mut lead) 0 true)
+    (while (< at n)
+      (let [op (u1 c at) next (next-at c at)]
+        (when (branch? op) (set! (mut lead) (target c at) true) (set! (mut lead) next true))
+        (when (or (= op TABLESWITCH) (= op LOOKUPSWITCH))
+          (switch-targets c at (mut targets))
+          (set! (mut lead) (get targets 0) true)
+          (for [k (range 0 (/ (- (len targets) 1) 2))] (set! (mut lead) (get targets (+ 2 (* 2 k))) true)))
+        (when (ends? op) (set! (mut lead) next true))
+        (set! at next)))
+    (free! (mut targets))
+    lead))
+
+;;; The kinds of the slots before an instruction: locals, then the stack.
+(defstruct Kinds [(slots (ArrayList u8)) (depth i64)])
+
+(defn kinds [(c (ptr Bytecode))] (-> Kinds)
+  (let [(mut s) (ArrayList::new [u8] (malloc-allocator))]
+    (for [_ (range 0 (+ (.locals c) (.stack c)))] (push! (mut s) (cast u8 ILLEGAL)))
+    (Kinds :slots s :depth 0)))
+(defn copy-kinds [(k (ptr Kinds))] (-> Kinds)
+  (let [(mut s) (ArrayList::new [u8] (malloc-allocator))]
+    (for [x (.slots k)] (push! (mut s) x))
+    (Kinds :slots s :depth (.depth k))))
+(defn free-kinds! [(k (ptr Kinds))] (-> void) (free! (field k slots)))
+(defn local-kind [(k (ptr Kinds)) (i i64)] (-> i64) (cast i64 (get (.slots k) i)))
+(defn set-local! [(k (ptr Kinds)) (i i64) (kind i64)] (-> void) (set! (field k slots) i (cast u8 kind)))

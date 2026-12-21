@@ -1,0 +1,86 @@
+;;; The few functions of JNI the compiler calls, by their places in its table (jni.h).
+(module jvm.jni)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defstruct Env [(env (ptr u8))])
+
+(defn entry [(e Env) (index i64)] (-> (ptr u8))
+  (p/load (p/index (p/load (p/cast (ptr (ptr (ptr u8))) (.env e))) index)))
+
+(const GET-OBJECT-CLASS 31)
+(const GET-METHOD-ID 33)
+(const CALL-OBJECT-METHOD-A 36)
+(const CALL-LONG-METHOD-A 54)
+(const GET-ARRAY-LENGTH 171)
+(const NEW-BYTE-ARRAY 176)
+(const NEW-LONG-ARRAY 180)
+(const GET-BYTE-ARRAY-REGION 200)
+(const SET-BYTE-ARRAY-REGION 208)
+(const SET-LONG-ARRAY-REGION 212)
+(const DELETE-LOCAL-REF 23)
+(const EXCEPTION-CHECK 228)
+
+(defn class-of [(e Env) (o u64)] (-> u64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64] u64) (entry e GET-OBJECT-CLASS))] (f (.env e) o)))
+
+(defn method-id [(e Env) (class u64) (name String) (signature String)] (-> u64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 (ptr u8) (ptr u8)] u64) (entry e GET-METHOD-ID))
+        id (f (.env e) class (c-string name) (c-string signature))]
+    (when (= id 0) (panic "the glue has no method {}{}" name signature))
+    id))
+
+;;; A NUL-ended copy, which stays.
+(defn c-string [(s String)] (-> (ptr u8))
+  (let [n (len s) out (p/cast (ptr u8) (malloc (+ n 1)))]
+    (for [i (range 0 n)] (p/store! (p/index out i) (get (cast (slice u8) s) i)))
+    (p/store! (p/index out n) (: 0 u8))
+    out))
+(extern malloc :cc (cc/NativeCc::C) [i64] (-> (ptr u8)))
+
+(defn failed? [(e Env)] (-> bool)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8)] u8) (entry e EXCEPTION-CHECK))] (!= (f (.env e)) (: 0 u8))))
+(defn sure! [(e Env) (what String)] (-> void)
+  (when (failed? e) (panic "the glue threw an exception: {}" what)))
+
+(defn call-long [(e Env) (o u64) (m u64) (args (slice u64))] (-> i64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 u64 (ptr u64)] i64) (entry e CALL-LONG-METHOD-A))
+        r (f (.env e) o m (data args))]
+    (sure! e "a call")
+    r))
+(defn call-object [(e Env) (o u64) (m u64) (args (slice u64))] (-> u64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 u64 (ptr u64)] u64) (entry e CALL-OBJECT-METHOD-A))
+        r (f (.env e) o m (data args))]
+    (sure! e "a call")
+    r))
+(defn forget! [(e Env) (o u64)] (-> void)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64] void) (entry e DELETE-LOCAL-REF))] (f (.env e) o)))
+
+(defn length-of [(e Env) (array u64)] (-> i64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64] i32) (entry e GET-ARRAY-LENGTH))] (cast i64 (f (.env e) array))))
+
+;;; A byte[]'s bytes, and it is let go.
+(defn bytes-of! [(e Env) (array u64)] (-> (ArrayList u8))
+  (let [n (length-of e array)
+        (mut out) (ArrayList::new [u8] (malloc-allocator))
+        f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u8)] void) (entry e GET-BYTE-ARRAY-REGION))]
+    (extend-zeroed! (mut out) n)
+    (when (> n 0) (f (.env e) array 0 (cast i32 n) (p/cast (ptr u8) (elem (mut out) 0))))
+    (forget! e array)
+    out))
+
+(defn byte-array [(e Env) (bytes (slice u8))] (-> u64)
+  (let [new (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) i32] u64) (entry e NEW-BYTE-ARRAY))
+        set (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u8)] void) (entry e SET-BYTE-ARRAY-REGION))
+        a (new (.env e) (cast i32 (len bytes)))]
+    (when (> (len bytes) 0) (set (.env e) a 0 (cast i32 (len bytes)) (data bytes)))
+    a))
+
+(defn long-array [(e Env) (words (slice u64))] (-> u64)
+  (let [new (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) i32] u64) (entry e NEW-LONG-ARRAY))
+        set (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u64)] void) (entry e SET-LONG-ARRAY-REGION))
+        a (new (.env e) (cast i32 (len words)))]
+    (when (> (len words) 0) (set (.env e) a 0 (cast i32 (len words)) (data words)))
+    a))

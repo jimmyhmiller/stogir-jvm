@@ -1,0 +1,7 @@
+[package]
+name = "stogir-jvm"
+entry = "src/glue.coil"
+source-roots = ["src"]
+
+[dependencies]
+native-backend = { path = "../coil-stogir-declarative/.worktrees/jit-support" }

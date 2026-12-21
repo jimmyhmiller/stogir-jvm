@@ -1,0 +1,56 @@
+;;; What the compiler asks the glue (java/stogir/Glue.java, Request), one compile at a time.
+(module jvm.ask)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "jvm.jni" :as jni)
+
+(defstruct Asker [(env jni/Env) (request u64) (ask u64) (bytes u64) (named u64)])
+
+(defn asker [(env jni/Env) (request u64)] (-> Asker)
+  (let [c (jni/class-of env request)]
+    (Asker :env env :request request
+           :ask (jni/method-id env c "ask" "(IJJ)J")
+           :bytes (jni/method-id env c "bytes" "(IJ)[B")
+           :named (jni/method-id env c "named" "(I[B)J"))))
+
+;;; As the glue numbers them.
+(const ENTRY-BCI 1)
+(const MAX-LOCALS 2)
+(const MAX-STACK 3)
+(const IS-STATIC 4)
+(const HANDLERS 5)
+(const ID 6)
+(const SYNCHRONIZED 7)
+(const CONSTANT-KIND 8)
+(const CONSTANT-BITS 9)
+(const TRAP 10)
+(const ARRAY-BASE 11)
+(const ARRAY-SCALE 12)
+(const CODE 1)
+(const SIGNATURE 2)
+(const NAME 3)
+(const FIELD 1)
+(const CONSTANT 2)
+(const ADDRESS 3)
+(const FLAG 4)
+(const DECLINE 5)
+(const RETRY 6)
+(const PRINT 7)
+(const NONE (: -9223372036854775808 i64))
+
+(defn ask [(a (ptr Asker)) (what i64) (x i64) (y i64)] (-> i64)
+  (jni/call-long (.env a) (.request a) (.ask a) [(cast u64 what) (p/cast u64 x) (p/cast u64 y)]))
+(defn bytes [(a (ptr Asker)) (what i64) (x i64)] (-> (ArrayList u8))
+  (jni/bytes-of! (.env a) (jni/call-object (.env a) (.request a) (.bytes a) [(cast u64 what) (p/cast u64 x)])))
+(defn named [(a (ptr Asker)) (what i64) (name String)] (-> i64)
+  (let [array (jni/byte-array (.env a) (cast (slice u8) name))
+        r (jni/call-long (.env a) (.request a) (.named a) [(cast u64 what) array])]
+    (jni/forget! (.env a) array)
+    r))
+;;; The same, which the VM has to have.
+(defn needed [(a (ptr Asker)) (what i64) (name String)] (-> i64)
+  (let [v (named a what name)]
+    (when (= v NONE) (panic "the VM has nothing of the name {}" name))
+    v))
+(defn say [(a (ptr Asker)) (text String)] (-> void) (named a PRINT text) (do))
