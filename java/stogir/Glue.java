@@ -144,7 +144,7 @@ public final class Glue extends JVMCIServiceLocator {
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
-        static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7, INTRINSIC = 8;
+        static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7, INTRINSIC = 8, OFFSET = 9;
 
         public long ask(int what, long a, long b) {
             switch (what) {
@@ -238,6 +238,12 @@ public final class Glue extends JVMCIServiceLocator {
                     case 5: return method(a).intrinsicId();
                     // Whether the JVM made it of a LambdaForm: all of it is there to be seen through.
                     case 6: return form(method(a)) ? 1 : 0;
+                    // How many bytes of code it has of its own now, or 0.
+                    case 10: { Integer n = method(a).hasCompiledCode() ? sizes.get(method(a)) : null; return n == null ? 0 : n; }
+                    // Whether the interpreter counted anything in it: it does once it ran it some hundred times.
+                    case 9: return method(a).getProfilingInfo() instanceof jdk.vm.ci.meta.DefaultProfilingInfo ? 0 : 1;
+                    // Whether it is of an exception's class.
+                    case 8: return runtime.getHostJVMCIBackend().getMetaAccess().lookupJavaType(Throwable.class).isAssignableFrom(method(a).getDeclaringClass()) ? 1 : 0;
                     // Which of the calls by a method handle it is: 1 invokeBasic, 2 linkToStatic,
                     // 3 linkToSpecial, 4 linkToVirtual, 5 linkToInterface, or 0.
                     case 7: {
@@ -337,8 +343,11 @@ public final class Glue extends JVMCIServiceLocator {
                 case HELD_FIELD: {
                     HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) handles.get((int) a);
                     JavaConstant o = (JavaConstant) handles.get((int) b);
-                    // What a call site goes to may be changed.
-                    if (f.getName().equals("target") && f.getDeclaringClass().getName().equals("Ljava/lang/invoke/CallSite;")) return -1;
+                    // What a call site goes to may be changed: then HotSpot throws the code away.
+                    if (f.getName().equals("target") && f.getDeclaringClass().getName().equals("Ljava/lang/invoke/CallSite;")) {
+                        JavaConstant to = ((HotSpotObjectConstant) o).getCallSiteTarget(assumptions);
+                        return to == null || to.isNull() ? -1 : handle(to);
+                    }
                     if (f.isStatic() || !(f.isStable() || (f.isFinal() && trusted((HotSpotResolvedObjectType) f.getDeclaringClass())))) return -1;
                     JavaConstant c = reflection().readFieldValue(f, o);
                     return c == null || (!f.isFinal() && c.isDefaultForKind()) ? -1 : handle(c);
@@ -435,6 +444,15 @@ public final class Glue extends JVMCIServiceLocator {
                 case DECLINE: reason = n; return 0;
                 case RETRY: reason = n; retry = true; return 0;
                 case PRINT: System.err.println(n); return 0;
+                // Where an object has a field: class.name.
+                case OFFSET: {
+                    int dot = n.lastIndexOf('.');
+                    try {
+                        ResolvedJavaType t = runtime.getHostJVMCIBackend().getMetaAccess().lookupJavaType(Class.forName(n.substring(0, dot), false, null));
+                        for (jdk.vm.ci.meta.ResolvedJavaField f : t.getInstanceFields(true)) if (f.getName().equals(n.substring(dot + 1))) return f.getOffset();
+                    } catch (ClassNotFoundException e) { throw new IllegalArgumentException("no class for the field " + n, e); }
+                    return Long.MIN_VALUE;
+                }
                 // The number the VM has for a method: class.name(arguments)result.
                 case INTRINSIC:
                     for (jdk.vm.ci.hotspot.VMIntrinsicMethod m : config.getIntrinsics())
@@ -518,8 +536,13 @@ public final class Glue extends JVMCIServiceLocator {
                 rescue < 0 ? null : StackSlot.get(kindOf(JavaKind.Long), rescue, false), m, request.getEntryBCI(), request.getId(),
                 request.getJvmciEnv(), false);
             jdk.vm.ci.code.InstalledCode there = runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
+            // Not that of a loop: calls do not go there.
+            if (request.getEntryBCI() < 0) sizes.put(m, code.length);
             if (dump != null) placed(dump, m, there.getStart(), code.length);
         }
+
+        /** How many bytes each method's own code is, for as long as the class is there. */
+        static final java.util.Map<HotSpotResolvedJavaMethod, Integer> sizes = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
         /** For tools/hot.py: where each method's code is, and its file. */
         static synchronized void placed(String dump, HotSpotResolvedJavaMethod m, long start, int size) {

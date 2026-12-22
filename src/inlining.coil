@@ -77,6 +77,14 @@
 (const LARGE 325)
 (const LIMIT 8000)
 (const DEEPEST 15)
+;;; How many bytes of code it has of its own that is too much to have again: it is called
+;;; (InlineSmallCode); a quarter of that where it is not often called.
+(const BIG 2500)
+;;; How small it is that it is always inlined (MaxTrivialSize).
+(const TRIVIAL 6)
+;;; How many values the graph has when no more goes into it, whatever it is
+;;; (LiveNodeCountInliningCutoff).
+(const FULL 40000)
 ;;; Often is once in so many times its caller is entered, and seldom less than once in so many
 ;;; (InlineFrequencyRatio, MinInlineFrequencyRatio); or, where nobody counted how often that
 ;;; is, often is more than so many times.
@@ -111,23 +119,37 @@
     (free! (mut root))))
 (defn text-of [(b (slice u8))] (-> String) (cast String b))
 
+;;; What inlining `method` takes of LIMIT: what is there to be seen through, or is to be
+;;; inlined always, next to nothing, or the calls by a few method handles would take it all.
+;;; Nor does LIMIT stop it.
+(defn cost [(a (ptr ask/Asker)) (method i64)] (-> i64)
+  (if (or (= (ask/ask a ask/CALLEE-FACT method 6) 1) (= (ask/ask a ask/CALLEE-FACT method 4) 1)) 1 (ask/ask a ask/CALLEE-FACT method 3)))
+
 (defn worth? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
   (let [a (.asker b)
         size (ask/ask a ask/CALLEE-FACT method 3)]
     (cond (not (.inlining (.whole b))) false
           (< size 0) false
-          (> (+ (.size (.whole b)) size) LIMIT) false
+          (> (len (.values (.f b))) FULL) false
           (= (ask/ask a ask/CALLEE-FACT method 6) 1) (and (< (forms b) FORMS) (<= (times b method) SAME-FORM))
           (or (> (deep b) DEEPEST) (> (times b method) 1)) false
           (= (ask/ask a ask/CALLEE-FACT method 4) 1) true
-          (<= size 6) true
-          (> size LARGE) false
+          ; What is about to throw is not where the time goes, unless that is what is compiled.
+          (and (= (ask/ask a ask/CALLEE-FACT method 8) 1) (= (ask/ask a ask/CALLEE-FACT 0 8) 0)) false
+          (<= size TRIVIAL) true
+          (or (> size LARGE) (> (+ (.size (.whole b)) size) LIMIT)) false
           :else (let [count (executions b at)
-                      entered (entries b)]
+                      entered (entries b)
+                      made (ask/ask a ask/CALLEE-FACT method 10)]
                   (cond (= count 0) false
+                        ; The interpreter hardly ever ran the caller, or it would have counted this,
+                        ; as it did what is compiled here (nothing if all is compiled at once).
+                        (and (< count 0) (= (ask/ask a ask/CALLEE-FACT 0 9) 1)) false
+                        (> made BIG) false
                         (or (< count 0) (<= entered 0)) (or (<= size SMALL) (> count OFTEN-UNCOUNTED))
-                        (<= size SMALL) (>= (* count SELDOM) entered)
-                        :else (>= (* count OFTEN) entered))))))
+                        (>= (* count OFTEN) entered) true
+                        (<= size SMALL) (and (>= (* count SELDOM) entered) (<= (* 4 made) BIG))
+                        :else false)))))
 
 ;;; How often the call at `at` was run. What a LambdaForm was made for shares its method with
 ;;; the like of it: its call is as frequent as that of it.

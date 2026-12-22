@@ -30,7 +30,7 @@
 (import "jvm.locks" :as locks)
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [enter! Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -76,13 +76,13 @@
         plain (cir/new-block! f)
         join (cir/new-block! f)]
     (cir/condbr! f minus odd plain)
-    (cir/set-block! f odd)
+    (enter! f odd)
     (cir/def-var! f r (if (= o cop/OP-SDIV) (op1! b cop/OP-NEG (type-of kind) x 0) (if (= kind bc/INT) (int! b 0) (long! b 0))))
     (cir/br! f join)
-    (cir/set-block! f plain)
+    (enter! f plain)
     (cir/def-var! f r (op2! b o kind x y))
     (cir/br! f join)
-    (cir/set-block! f join)
+    (enter! f join)
     (cir/use-var! f r)))
 
 (defn shift! [(b (ptr Build)) (op i64)] (-> void)
@@ -211,7 +211,7 @@
       (pop! (field b unwritten))
       (if (= (.from u) -2)
           (write-head! b (get (.rounds b) (block-of b (.to u))) (.to u))
-          (do (cir/set-block! (.f b) (.block u))
+          (do (enter! (.f b) (.block u))
               (go! b (.from u) (.to u)))))))
 
 ;;; To `bci` from the instruction at `from` (-1 from the entry). A way round a loop with a
@@ -364,20 +364,19 @@
                 (let [there (cir/new-block! f) not-there (cir/new-block! f)]
                   (push! (mut blocks) there)
                   (cir/condbr! f is there not-there)
-                  (cir/set-block! f not-there)))))))
+                  (enter! f not-there)))))))
     (calls/begun! b s)
     ; What is left where the tests end: the last way, or the call by class.
     (when (= (.rest plan) inlining/CALL)
       (calls/meet! b (mut meet) result (calls/java-call! b s (.handle (.callee s)) (if (= (.op s) 185) INTERFACE VIRTUAL))))
     (when (> n (len blocks)) (one-way! b s (.method (get (.ways plan) (- n 1))) (mut meet) result))
     (for [i (range 0 (len blocks))]
-      (cir/set-block! f (get blocks i))
+      (enter! f (get blocks i))
       (one-way! b s (.method (get (.ways plan) i)) (mut meet) result))
     (free! (mut blocks))
     (if (= (.block meet) (cir/none))
         false
-        (do (cir/set-block! f (.block meet))
-            (cir/seal! f (.block meet))      ; each way it goes is there
+        (do (enter! f (.block meet))
             (when (!= k bc/VOID)
               (let [v (cir/use-var! f result)]
                 (when (and (= n 1) (and (= (.rest plan) inlining/NEVER) (>= (.type meet) 0))) (is-one-of! b v (.type meet)))
@@ -398,7 +397,7 @@
         (mut written) (bc/written (code-of (mut c)))
         (mut slot) 0]
     (ask/ask (.asker b) ask/INLINED h 0)
-    (set! (.size (.whole b)) (+ (.size (.whole b)) (len (.bytes (.code what)))))
+    (set! (.size (.whole b)) (+ (.size (.whole b)) (inlining/cost (.asker b) h)))
     (set! (.caller c) b)
     (set! (.call-at c) (.at s))
     (set! (.after c) (.block m))
@@ -554,6 +553,7 @@
     (set! (.held b) (get (.helds b) bci))
     (for [i (range 0 (width b))] (set! (field (field b kinds) slots) i (get (.entered b) (+ (* bci (width b)) i))))
     (cir/set-block! (.f b) (get (.blocks b) bci))
+    (when (and (.reducible (.loops b)) (not (loops/head? (field b loops) (block-of b bci)))) (cir/seal! (.f b) (get (.blocks b) bci)))
     (while (and on (not (declined? b)))
       (set! on (instruction! b at))
       (let [next (bc/next-at c at)]
@@ -725,15 +725,25 @@
     (rest! b bci))
   (not (declined? b)))
 
+;;; Out of the blocks to be written, the first of them in reverse postorder: so all that
+;;; leads to one was written before it, but for the ways round to a loop's head, and what is
+;;; known in it, such as which method a handle is of, is known as it is written.
+(defn next! [(b (ptr Build))] (-> i64)
+  (let [n (len (.work b))
+        (mut first) 0]
+    (for [k (range 1 n)]
+      (when (< (order-of b (get (.work b) k)) (order-of b (get (.work b) first))) (set! first k)))
+    (let [bci (get (.work b) first)]
+      (set! (field b work) first (get (.work b) (- n 1)))
+      (pop! (field b work))
+      bci)))
+(defn order-of [(b (ptr Build)) (bci i64)] (-> i64) (get (.order (.loops b)) (block-of b bci)))
+
 ;;; From `bci` on, and all that is reached from there. Of it `.reason b` says why it could
 ;;; not be compiled, if so.
 (defn rest! [(b (ptr Build)) (bci i64)] (-> void)
   (go! b -1 bci)
   (write-unwritten! b)
-  ; Unless it is gone back to, all that is known of the arguments is known there.
-  (when (and (.reducible (.loops b)) (not (loops/head? (field b loops) (block-of b bci)))) (cir/seal! (.f b) (get (.blocks b) bci)))
   (while (and (> (len (.work b)) 0) (not (declined? b)))
-    (let [next (get (.work b) (- (len (.work b)) 1))]
-      (pop! (field b work))
-      (block! b next)))
+    (block! b (next! b)))
   (when (not (declined? b)) (give-loops! b)))

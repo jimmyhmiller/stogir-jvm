@@ -9,7 +9,7 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
+(import "jvm.build" :use [enter! Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -73,7 +73,7 @@
         marking (cir/new-block! f)]
     (cir/mark-cold! f marking)
     (cir/condbr! f idle on marking)
-    (cir/set-block! f marking)))
+    (enter! f marking)))
 
 ;;; While G1 marks, reference `v`, which it may not find where it was, is put in the
 ;;; thread's queue if it is not null.
@@ -84,9 +84,9 @@
         some (cir/new-block! f)]
     (marking! b on)
     (cir/condbr! f (icmp! b cir/P-NE v (long! b 0)) some on)
-    (cir/set-block! f some)
+    (enter! f some)
     (queue! b v (.marked-index vm) (.marked-buffer vm) (.note-old vm) on)
-    (cir/set-block! f on)))
+    (enter! f on)))
 
 ;;; The same of a reference about to be written over.
 (defn note-old! [(b (ptr Build)) (p u32) (offset i64) (group u32)] (-> void)
@@ -99,9 +99,9 @@
           old (if (< shift 0) kept (widened! b kept shift (.oop-base vm)))
           some (cir/new-block! f)]
       (cir/condbr! f (icmp! b cir/P-NE kept (long! b 0)) some on)
-      (cir/set-block! f some)
+      (enter! f some)
       (queue! b old (.marked-index vm) (.marked-buffer vm) (.note-old vm) on)
-      (cir/set-block! f on))))
+      (enter! f on))))
 
 ;;; After reference `v` was stored at `p`: G1 wants the card of any but one in the same
 ;;; region or null, or on a card that is young or noted already, in the thread's queue.
@@ -115,21 +115,21 @@
         clean (cir/new-block! f)]
     ; Null first: past that `v` is what its word stands for, with nothing to choose.
     (cir/condbr! f (icmp! b cir/P-EQ v (long! b 0)) on some)
-    (cir/set-block! f some)
+    (enter! f some)
     (let [apart (cir/op2! f cop/OP-LSHR cop/T-I64 (cir/op2! f cop/OP-XOR cop/T-I64 p v 0 0) (long! b (.region-shift vm)) 0 0)]
       (cir/condbr! f (icmp! b cir/P-EQ apart (long! b 0)) on across))
-    (cir/set-block! f across)
+    (enter! f across)
     (let [card (card! b at)]
       (cir/condbr! f (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 card 0 1 false) (long! b (.young vm))) on old)
       (cir/mark-cold! f old)
-      (cir/set-block! f old)
+      (enter! f old)
       (cir/op0! f cop/OP-FENCE cop/T-VOID 0 0)
       (cir/condbr! f (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 card 0 1 false) (long! b 0)) on clean)
       (cir/mark-cold! f clean)
-      (cir/set-block! f clean)
+      (enter! f clean)
       (cir/store-mem! f card (long! b 0) 0 1)
       (queue! b card (.dirty-index vm) (.dirty-buffer vm) (.note-card vm) on)
-      (cir/set-block! f on))))
+      (enter! f on))))
 
 ;;; `x` in one of the thread's queues, which fills from its end, or if it is full given to
 ;;; the VM's `full`. On to `on`.
@@ -140,13 +140,13 @@
         room (cir/new-block! f)
         none (cir/new-block! f)]
     (cir/condbr! f (icmp! b cir/P-NE left (long! b 0)) room none)
-    (cir/set-block! f room)
+    (enter! f room)
     (let [next (cir/addi! f left -8)]
       (cir/store-mem! f thread next index 8)
       (cir/store-mem! f (cir/op2! f cop/OP-ADD cop/T-I64 (cir/load-mem! f cop/T-I64 thread buffer 8 false) next 0 0) x 0 8)
       (cir/br! f on))
     (cir/mark-cold! f none)
-    (cir/set-block! f none)
+    (enter! f none)
     (let [values [thread x]] (leaf-call! b full values))
     (cir/br! f on)))
 
@@ -164,10 +164,10 @@
       (when (not (null? b v))
         (let [stored (cir/new-block! f) on (cir/new-block! f)]
           (cir/condbr! f done stored on)
-          (cir/set-block! f stored)
+          (enter! f stored)
           (if (.regions vm) (note-stored! b p v p) (do (cir/store-mem! f (card! b p) (long! b 0) 0 1) (do)))
           (cir/br! f on)
-          (cir/set-block! f on)))
+          (enter! f on)))
       (if wanted (tracked! b (if (< shift 0) old (widened! b old shift (.oop-base vm)))) (as-int! b done)))))
 
 ;;; ---- arrays ------------------------------------------------------------------------
@@ -258,12 +258,12 @@
       (let [on (cir/new-block! f)
             some (cir/new-block! f)]
         (cir/condbr! f (icmp! b cir/P-EQ v (long! b 0)) on some)
-        (cir/set-block! f some)
+        (enter! f some)
         (let [wanted (certified! b (cir/load-mem! f cop/T-I64 (klass! b array) (.element-klass (.vm b)) 8 false) KLASSES 8 (| READS KEPT))
               ok (extends! b (klass! b v) wanted (cir/none))]
           (check! b at ok (.store-trap (.vm b))))
         (cir/br! f on)
-        (cir/set-block! f on)))
+        (enter! f on)))
     (take! b bc/OBJECT)
     (take! b bc/INT)
     (take! b bc/OBJECT)
@@ -364,8 +364,7 @@
         top (cir/load-mem! f cop/T-I64 thread (.room vm) 8 false)
         after (cir/op2! f cop/OP-ADD cop/T-I64 top bytes 0 0)]
     (cir/condbr! f (icmp! b cir/P-ULE after (cir/load-mem! f cop/T-I64 thread (.room-end vm) 8 false)) begun other)
-    (cir/seal! f begun)
-    (cir/set-block! f begun)
+    (enter! f begun)
     (cir/store-mem! f thread after (.room vm) 8)
     (cir/store-mem! f top (long! b (.header vm)) 0 8)
     (cir/store-mem! f top (narrow-klass! b klass) (.klass-offset vm) (klass-bytes b))
@@ -393,24 +392,21 @@
         rest (cir/new-block! f)]
     (cir/mark-cold! f other)
     (cir/condbr! f fits near other)
-    (cir/seal! f near)
-    (cir/set-block! f near)
+    (enter! f near)
     (let [object (carve! b (long! b (.klass t)) bytes other)]
       (cir/br! f rest)
       (cir/seal! f rest)
-      (cir/seal! f other)
-      (cir/set-block! f other)
+      (enter! f other)
       (cir/def-var! f made (vm-call! b at entry values))
       (cir/br! f join)
-      (cir/set-block! f rest)
+      (enter! f rest)
       (Making :object object :join join :var made))))
 
 (defn done! [(b (ptr Build)) (m Making)] (-> u32)
   (publish! b)
   (cir/def-var! (.f b) (.var m) (.object m))
   (cir/br! (.f b) (.join m))
-  (cir/seal! (.f b) (.join m))
-  (cir/set-block! (.f b) (.join m))
+  (enter! (.f b) (.join m))
   (tracked! b (cir/use-var! (.f b) (.var m))))
 
 ;;; The fields of `o`, just made, of class `t`, zero: a half word that is left over, then
@@ -522,34 +518,34 @@
         no (long! b 0)]
     (cir/def-var! f r yes)
     (cir/condbr! f (icmp! b cir/P-EQ k of) join differs)
-    (cir/set-block! f differs)
+    (enter! f differs)
     (let [where (if (= check (cir/none)) (check-offset! b of) check)
           at (cir/load-mem! f cop/T-I64 (cir/op2! f cop/OP-ADD cop/T-I64 k where 0 0) 0 8 false)]
       (cir/condbr! f (icmp! b cir/P-EQ at of) join elsewhere)
-      (cir/set-block! f elsewhere)
+      (enter! f elsewhere)
       (cir/def-var! f r no)
       (cir/condbr! f (icmp! b cir/P-EQ where (long! b cache)) search join))
     ; Interfaces, and what is too deep: all that `k` extends of those, one by one. Seldom, as
     ; what was found last is found at once.
     (for [seldom [search head look next found]] (cir/mark-cold! f seldom))
-    (cir/set-block! f search)
+    (enter! f search)
     (let [all (cir/load-mem! f cop/T-I64 k (.supers vm) 8 false)
           n (cir/load-mem! f cop/T-I64 all (.supers-length vm) 4 true)]
       (cir/def-var! f i (long! b 0))
       (cir/br! f head)
       (cir/set-block! f head)
       (cir/condbr! f (icmp! b cir/P-SLT (cir/use-var! f i) n) look join)
-      (cir/set-block! f look)
+      (enter! f look)
       (let [one (cir/load-mem! f cop/T-I64 (cir/op2! f cop/OP-PTRADD cop/T-I64 all (cir/use-var! f i) 8 0) (.supers-data vm) 8 false)]
         (cir/condbr! f (icmp! b cir/P-EQ one of) found next)
-        (cir/set-block! f next)
+        (enter! f next)
         (cir/def-var! f i (cir/addi! f (cir/use-var! f i) 1))
         (cir/br! f head)
-        (cir/set-block! f found)
+        (enter! f found)
         (cir/store-mem! f k of cache 8)
         (cir/def-var! f r yes)
         (cir/br! f join)))
-    (cir/set-block! f join)
+    (enter! f join)
     (cir/use-var! f r)))
 
 (defn check-offset! [(b (ptr Build)) (of u32)] (-> u32)
@@ -579,15 +575,13 @@
         r (cir/new-var! f cop/T-I64)]
     (cir/def-var! f r (long! b 0))
     (cir/condbr! f (icmp! b cir/P-EQ o (long! b 0)) on some)
-    (cir/seal! f some)
-    (cir/set-block! f some)
+    (enter! f some)
     (if (not (.known t))
         (trap! b at (.unresolved-trap (.vm b)))
         (let [ok (is! b o t)]
           (if (= op 192) (check! b at ok (.cast-trap (.vm b))) (cir/def-var! f r ok))
           (cir/br! f on)))
-    (cir/set-block! f on)
-    (cir/seal! f on)
+    (enter! f on)
     (when (= op 193)
       (take! b bc/OBJECT)
       (give! b bc/INT (as-int! b (cir/use-var! f r))))

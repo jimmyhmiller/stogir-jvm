@@ -107,7 +107,7 @@
    (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
    (catches bool)                  ; whether an exception may be for something here
    (inlining bool)                 ; whether methods are inlined
-   (size i64)                      ; how many bytes of bytecode were
+   (size i64)                      ; how many bytes of bytecode were, as inlining/cost has it
    (reason String)])               ; why it cannot be compiled
 
 (defn whole [(inlining bool)] (-> Whole)
@@ -306,6 +306,13 @@
 (defn word! [(b (ptr Build)) (kind i64) (v u32)] (-> u32)
   (if (= kind bc/INT) (op1! b cop/OP-ZEXT cop/T-I64 v 32) v))
 
+;;; On in `block`, now that all that goes to it is there: what is known at the end of that,
+;;; such as which object a value is, is known in it. (Else, as of a loop's head, it is only
+;;; once the whole function is.)
+(defn enter! [(f (ptr cir/Func)) (block u32)] (-> void)
+  (cir/seal! f block)
+  (cir/set-block! f block))
+
 ;;; Goes on in a new block if `c`, and in the one given back if not, which is `cold` if that
 ;;; is seldom.
 (defn fork! [(b (ptr Build)) (c u32) (cold bool)] (-> u32)
@@ -314,8 +321,7 @@
         no (cir/new-block! f)]
     (when cold (cir/mark-cold! f no))
     (cir/condbr! f c yes no)
-    (cir/seal! f yes)
-    (cir/set-block! f yes)
+    (enter! f yes)
     no))
 
 ;;; A call of `entry` in the VM, which needs no map: no collector runs in it.
@@ -470,14 +476,15 @@
 (const NOTHING (: 255 u32))       ; the register of a call that gives nothing back
 
 ;;; Before a branch back to `bci`: a poll, which shows what is wanted there. HotSpot
-;;; saves every register when it stops a thread at one.
+;;; saves every register when it stops a thread at one, but does not say where it has the two
+;;; it works with itself, x8 and x9: a reference there it would not find.
 (defn poll! [(b (ptr Build)) (bci i64)] (-> void)
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
         (mut live) (ArrayList::new [u64] (malloc-allocator))]
     (for [i (range 0 (words b))] (push! (mut live) (get (.live b) (+ (* bci (words b)) i))))
     (a64/load! (mut code) (: 8 u32) a64/THREAD (.polling-page (.vm b)))
     (a64/load-w! (mut code) a64/ZR (: 8 u32) 0)
-    (stop! b (Stop :bci bci :kind POLL :clobbers (<< (: 1 u64) 8) :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+    (stop! b (Stop :bci bci :kind POLL :clobbers (<< (: 3 u64) 8) :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
            (slice live) (slice code) [] [])
     (free! (mut code))
     (free! (mut live))))
@@ -497,10 +504,9 @@
     (cir/condbr! f ok on off)
     ; Nothing else goes to either, so what is read there is what it is here.
     (cir/seal! f on)
-    (cir/seal! f off)
-    (cir/set-block! f off)
+    (enter! f off)
     (trap! b at why)
-    (cir/set-block! f on)))
+    (enter! f on)))
 
 (defn trap! [(b (ptr Build)) (at i64) (why i64)] (-> void)
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))

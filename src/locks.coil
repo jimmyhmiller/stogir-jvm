@@ -3,7 +3,7 @@
 (module jvm.locks)
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
-(import "jvm.build" :use [Build Lock decline! long! icmp! thread! leaf-call! vm-call! tracked!])
+(import "jvm.build" :use [enter! Build Lock decline! long! icmp! thread! leaf-call! vm-call! tracked!])
 
 ;;; The next lock to be held.
 (defn hold! [(b (ptr Build)) (o u32)] (-> Lock)
@@ -42,23 +42,23 @@
     (cir/store-mem! f place free 0 8)
     ; Bit 1: the object has a monitor of its own.
     (cir/condbr! f (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 header (long! b 2) 0 0) (long! b 0)) light slow)
-    (cir/set-block! f light)
+    (enter! f light)
     (let [old (cir/op3! f cop/OP-CMPXCHG cop/T-I64 o free place 0 8)]
       (cir/condbr! f (icmp! b cir/P-EQ old free) took lost)
-      (cir/set-block! f lost)
+      (enter! f lost)
       ; The header says a frame not a page out from here: this thread has the lock.
       (let [apart (cir/op2! f cop/OP-SUB cop/T-I64 old place 0 0)]
         (cir/condbr! f (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 apart (long! b (- 7 (.page (.vm b)))) 0 0) (long! b 0)) again slow)))
-    (cir/set-block! f again)
+    (enter! f again)
     (cir/store-mem! f place (long! b 0) 0 8)
     (cir/br! f took)
-    (cir/set-block! f took)
+    (enter! f took)
     (count! b 1)
     (cir/br! f join)
-    (cir/set-block! f slow)
+    (enter! f slow)
     (let [values [(cir/use-var! f (.owner l)) place]] (vm-call! b next (.lock (.vm b)) values))
     (cir/br! f join)
-    (cir/set-block! f join)))
+    (enter! f join)))
 
 ;;; The lock taken last let go.
 (defn unlock! [(b (ptr Build))] (-> void)
@@ -75,13 +75,13 @@
             join (cir/new-block! f)]
         (cir/mark-cold! f slow)
         (cir/condbr! f (icmp! b cir/P-EQ was (long! b 0)) free last)
-        (cir/set-block! f last)
+        (enter! f last)
         (cir/condbr! f (icmp! b cir/P-EQ (cir/op3! f cop/OP-CMPXCHG cop/T-I64 o place was 0 8) place) free slow)
-        (cir/set-block! f slow)
+        (enter! f slow)
         (let [values [(thread! b) o place]] (leaf-call! b (.unlock (.vm b)) values))
         (cir/br! f join)
-        (cir/set-block! f free)
+        (enter! f free)
         (count! b -1)
         (cir/br! f join)
-        (cir/set-block! f join)
+        (enter! f join)
         (set! (.held b) (- (.held b) 1)))))

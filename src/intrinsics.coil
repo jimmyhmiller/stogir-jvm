@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [object-of Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! KLASSES READS KEPT])
+(import "jvm.build" :use [enter! object-of Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -37,6 +37,7 @@
 (const INSTANCE 18)  ; whether an object is of a class given so
 (const NOTHING 19)
 (const FIXED 20)     ; whether the reference is known now
+(const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
 
 (defn table! [(a (ptr ask/Asker))] (-> (ArrayList Known))
   (let [(mut t) (ArrayList::new [Known] (malloc-allocator))
@@ -102,6 +103,9 @@
       (known! (mut t) a m ".onSpinWait()V" NOTHING 0 0))
     (known! (mut t) a "java/lang/invoke/MethodHandleImpl" ".isCompileConstant(Ljava/lang/Object;)Z" FIXED 0 0)
     (known! (mut t) a "java/lang/Class" ".isInstance(Ljava/lang/Object;)Z" INSTANCE 0 0)
+    (let [referent (ask/needed a ask/OFFSET "java.lang.ref.Reference.referent")]
+      (known! (mut t) a "java/lang/ref/Reference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent)
+      (known! (mut t) a "java/lang/ref/PhantomReference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent))
     (known! (mut t) a "java/lang/reflect/Array" ".newArray(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-ARRAY 0 0)
     (memory! (mut t) a)
     t))
@@ -167,6 +171,8 @@
         how (.how k)
         r (.result s)]
     (cond (= how FIXED) (int! b (if (< (object-of b (arg s 0)) 0) 0 1))
+          ; It is only compared, so the collector is not told that it is in use.
+          (= how REFERS) (as-int! b (icmp! b cir/P-EQ (objects/reference! b (arg s 0) (.imm k) ANYTHING false) (arg s 1)))
           (= how VALUE)
             (let [n (len (.values s)) ty (type-of r)]
               (cond (= n 1) (cir/op1! f (.op k) ty (arg s 0) (.imm k) 0)
@@ -227,13 +233,13 @@
     (cir/mark-cold! (.f b) x)
     x))
 (defn call! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (slow u32) (m (mut calls/Joining)) (result u32)] (-> void)
-  (cir/set-block! (.f b) slow)
+  (enter! (.f b) slow)
   (calls/meet! b (mut m) result (calls/call! b s h)))
 ;;; On if `c`; else to `slow`.
 (defn need! [(b (ptr Build)) (c u32) (slow u32)] (-> void)
   (let [on (cir/new-block! (.f b))]
     (cir/condbr! (.f b) c on slow)
-    (cir/set-block! (.f b) on)))
+    (enter! (.f b) on)))
 (defn some! [(b (ptr Build)) (v u32) (slow u32)] (-> void) (need! b (icmp! b cir/P-NE v (long! b 0)) slow))
 
 ;;; The hash in the header of an object that is not locked, if it was asked for before.
@@ -263,7 +269,7 @@
       (free! (mut words))
       (need! b (icmp! b cir/P-EQ left (int! b 0)) slow)
       (calls/meet! b (mut m) result (cir/none))
-      (cir/set-block! f slow)
+      (enter! f slow)
       (let [did (cir/op2! f cop/OP-XOR cop/T-I32 left (int! b -1) 0 0)]
         (for [k (range 0 3)]
           (set! (field s values) (get ints k) (cir/op2! f (if (= k 2) cop/OP-SUB cop/OP-ADD) cop/T-I32 (get kept k) did 0 0))))
@@ -356,6 +362,21 @@
     (call! b s h slow (mut m) result)))
 
 (defn instance! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+  (let [c (object-of b (arg s 0))
+        named (if (< c 0) -1 (ask/ask (.asker b) ask/NAMED-TYPE c 0))
+        o (arg s 1)]
+    (if (< named 0)
+        (instance-of-any! b s h (mut m) result)
+        ; The class is known: as instanceof is done.
+        (let [t (link/type-of-handle (.asker b) named)]
+          (if (objects/surely? b o t)
+              (calls/meet! b (mut m) result (int! b 1))
+              (let [null (cir/new-block! (.f b))]
+                (some! b o null)
+                (calls/meet! b (mut m) result (as-int! b (objects/is! b o t)))
+                (enter! (.f b) null)
+                (calls/meet! b (mut m) result (int! b 0))))))))
+(defn instance-of-any! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
   (let [f (.f b)
         slow (cold! b)
         null (cir/new-block! f)
@@ -364,6 +385,6 @@
     (some! b klass slow)
     (some! b o null)
     (calls/meet! b (mut m) result (as-int! b (objects/extends! b (objects/klass! b o) klass (cir/none))))
-    (cir/set-block! f null)
+    (enter! f null)
     (calls/meet! b (mut m) result (int! b 0))
     (call! b s h slow (mut m) result)))
