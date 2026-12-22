@@ -22,6 +22,63 @@
     (cir/store-mem! f thread (cir/addi! f n more) (.locks-held (.vm b)) 8)
     (do)))
 
+;;; Where in a monitor, which a header with bit 1 set is but for that, word `offset` is.
+(defn in-monitor [(b (ptr Build)) (header u32) (offset i64)] (-> u32) (cir/addi! (.f b) header (- offset 2)))
+(defn read-monitor! [(b (ptr Build)) (header u32) (offset i64)] (-> u32)
+  (cir/op1! (.f b) cop/OP-ATOMIC-LOAD cop/T-I64 (in-monitor b header offset) 5 8))
+(defn write-monitor! [(b (ptr Build)) (header u32) (offset i64) (v u32)] (-> void)
+  (cir/op2! (.f b) cop/OP-ATOMIC-STORE cop/T-VOID (in-monitor b header offset) v 5 8)
+  (do))
+
+;;; The lock of an object whose monitor `header` is, as others wanted it or it was waited on:
+;;; taken if nobody has it, or once more if this thread has.
+(defn own! [(b (ptr Build)) (header u32) (took u32) (slow u32)] (-> void)
+  (let [f (.f b)
+        thread (thread! b)
+        had (cir/new-block! f)
+        more (cir/new-block! f)
+        old (cir/op3! f cop/OP-CMPXCHG cop/T-I64 (in-monitor b header (.owner (.vm b))) (long! b 0) thread 0 8)]
+    (cir/condbr! f (icmp! b cir/P-EQ old (long! b 0)) took had)
+    (enter! f had)
+    (cir/condbr! f (icmp! b cir/P-EQ old thread) more slow)
+    (enter! f more)
+    (write-monitor! b header (.recursions (.vm b)) (cir/addi! f (read-monitor! b header (.recursions (.vm b))) 1))
+    (cir/br! f took)))
+
+;;; That let go, or once less. If others wait for it but none of them is about to have it, the
+;;; VM sees to that. One that was may have gone meanwhile: then the lock is taken back for it to
+;;; do so, unless somebody has it, who will.
+(defn disown! [(b (ptr Build)) (header u32) (free u32) (slow u32)] (-> void)
+  (let [f (.f b)
+        vm (.vm b)
+        zero (long! b 0)
+        less (cir/new-block! f)
+        last (cir/new-block! f)
+        alone (cir/new-block! f)
+        wanted (cir/new-block! f)
+        next (cir/new-block! f)
+        gone (cir/new-block! f)
+        times (read-monitor! b header (.recursions vm))]
+    (cir/condbr! f (icmp! b cir/P-NE times zero) less last)
+    (enter! f less)
+    (write-monitor! b header (.recursions vm) (cir/addi! f times -1))
+    (cir/br! f free)
+    (enter! f last)
+    (let [waiting (cir/op2! f cop/OP-OR cop/T-I64 (read-monitor! b header (.queue vm)) (read-monitor! b header (.entries vm)) 0 0)]
+      (cir/condbr! f (icmp! b cir/P-EQ waiting zero) alone wanted))
+    (enter! f alone)
+    (write-monitor! b header (.owner vm) zero)
+    (cir/br! f free)
+    (enter! f wanted)
+    (cir/condbr! f (icmp! b cir/P-NE (read-monitor! b header (.successor vm)) zero) next slow)
+    (enter! f next)
+    (write-monitor! b header (.owner vm) zero)
+    (cir/op0! f cop/OP-FENCE cop/T-VOID 0 0)
+    (cir/condbr! f (icmp! b cir/P-NE (read-monitor! b header (.successor vm)) zero) free gone)
+    (enter! f gone)
+    (let [old (cir/op3! f cop/OP-CMPXCHG cop/T-I64 (in-monitor b header (.owner vm)) zero (thread! b) 0 8)]
+      (cir/condbr! f (icmp! b cir/P-NE old zero) free slow))))
+
 ;;; The lock of `o`, not null, taken; `next` is the instruction after, with the stack as it is then.
 (defn lock! [(b (ptr Build)) (next i64) (o u32)] (-> void)
   (when (not (.stack-locks (.vm b))) (decline! b "locks are not on the stack in this VM"))
@@ -32,16 +89,20 @@
         light (cir/new-block! f)
         lost (cir/new-block! f)
         again (cir/new-block! f)
+        heavy (cir/new-block! f)
         slow (cir/new-block! f)
         join (cir/new-block! f)
         header (cir/load-mem! f cop/T-I64 o 0 8 false)
         free (cir/op2! f cop/OP-OR cop/T-I64 header (long! b 1) 0 0)]
+    (cir/mark-cold! f heavy)
     (cir/mark-cold! f slow)
     ; Not 0 whichever way it goes: 0 is a lock the thread had already, and of a monitor that
     ; it has already the VM counts one more and leaves this as it is.
     (cir/store-mem! f place free 0 8)
     ; Bit 1: the object has a monitor of its own.
-    (cir/condbr! f (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 header (long! b 2) 0 0) (long! b 0)) light slow)
+    (cir/condbr! f (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 header (long! b 2) 0 0) (long! b 0)) light heavy)
+    (enter! f heavy)
+    (own! b header took slow)
     (enter! f light)
     (let [old (cir/op3! f cop/OP-CMPXCHG cop/T-I64 o free place 0 8)]
       (cir/condbr! f (icmp! b cir/P-EQ old free) took lost)
@@ -71,11 +132,19 @@
             was (cir/load-mem! f cop/T-I64 place 0 8 false)
             free (cir/new-block! f)
             last (cir/new-block! f)
+            light (cir/new-block! f)
+            heavy (cir/new-block! f)
             slow (cir/new-block! f)
             join (cir/new-block! f)]
+        (cir/mark-cold! f heavy)
         (cir/mark-cold! f slow)
         (cir/condbr! f (icmp! b cir/P-EQ was (long! b 0)) free last)
         (enter! f last)
+        (let [header (cir/op1! f cop/OP-ATOMIC-LOAD cop/T-I64 o 5 8)]
+          (cir/condbr! f (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 header (long! b 2) 0 0) (long! b 0)) light heavy)
+          (enter! f heavy)
+          (disown! b header free slow))
+        (enter! f light)
         (cir/condbr! f (icmp! b cir/P-EQ (cir/op3! f cop/OP-CMPXCHG cop/T-I64 o place was 0 8) place) free slow)
         (enter! f slow)
         (let [values [(thread! b) o place]] (leaf-call! b (.unlock (.vm b)) values))

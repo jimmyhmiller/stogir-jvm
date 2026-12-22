@@ -132,7 +132,8 @@
    (marking i64) (marked-index i64) (marked-buffer i64) (dirty-index i64) (dirty-buffer i64)
    (note-old u64) (note-card u64)
    (frem u64) (drem u64)
-   (lock u64) (unlock u64) (locks-held i64) (page i64)       ; and where the thread counts its locks
+   (lock u64) (unlock u64) (locks-held i64) (page i64)
+   (owner i64) (recursions i64) (queue i64) (entries i64) (successor i64)   ; of a monitor       ; and where the thread counts its locks
    (stack-locks bool)                ; that it locks as `lock!` does
    (unhook u64)                      ; what is told that a running method's locals were taken over
    ; What a call of the VM goes through (stubs.coil), and what it calls.
