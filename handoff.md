@@ -13,7 +13,7 @@ C2, and with C1 at the low tier. On AArch64 (this Mac) and x86-64 (the Linux hos
 
 ```sh
 ./build.sh                          # both halves
-./test.sh                           # 17 programs, 3 collectors each, against the stock JVM
+./test.sh                           # 18 programs, 3 collectors each, against the stock JVM
 COMPILE_ALL=1 ./test.sh Objects Known Strings Throws Rounds Handles Arrays Atomics Monitors
 python3 -I tools/hot.py -w 7 -s 5 -n 10 CLASSPATH CLASS ARGS    # hottest instructions
 ```
@@ -57,6 +57,27 @@ Times over the other compiler's, warm: under 1 is faster than it. 22 December 20
 | Sieve | 1.00 | 0.94 |
 | Storage | 0.72 | 0.39 |
 | Towers | 1.16 | 0.66 |
+
+**Rhino 1.7.15 as an interpreter (`setOptimizationLevel(-1)`), Mac** (best of 5 rounds, over C2; Spool's
+nine scripts in `~/Documents/Code/projects/spool/bench/rhino/js`)
+
+| | /C2 |
+|---|---|
+| Fibonacci | 0.64 |
+| Mandelbrot | 0.70 |
+| Trees | 0.77 |
+| Numeric | 0.80 |
+| Closures | 0.84 |
+| Words | 0.90 |
+| Sieve | 0.95 |
+| Orders | 0.99 |
+| Hello | 1.13 |
+
+Geometric mean 0.85. What did it: ways of a `switch` never gone are left out (`compile.coil`, `went-to`),
+cheap values are made where they are read when few cases read them (`schedule.pass`, `for-few?`), a switch
+of 12 cases or more goes by a table though its keys are far apart (`cfg.pass`, `by-table?`), and the steps of
+a constant are no use of it (`alloc.pass`, `drop-unwanted`). `tests/Switches.java` tests the first.
+Not done: a box where one way brings an object and the other a new `Double` is still made there.
 
 **Rhino 1.9.3 running Octane, Linux x86-64** (ms, medians of 3 runs)
 
