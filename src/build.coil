@@ -495,7 +495,7 @@
     (while (and (< k (len (.objects w))) (!= (get (.objects w) k) handle)) (set! k (+ k 1)))
     (when (= k (len (.objects w))) (push! (field w objects) handle))
     (while (<= (len (.data-names b)) k) (push! (.data-names b) (code/name! (.maker b) "a word of the data section" 0)))
-    (let [v (tracked! b (cir/load-mem! (.f b) cop/T-I64 (cir/sym! (.f b) (get (.data-names b) k) 0) 0 8 false))]
+    (let [v (tracked! b (certified! b (cir/load-mem! (.f b) cop/T-I64 (cir/sym! (.f b) (get (.data-names b) k) 0) 0 8 false) CONSTANTS 8 READS))]
       (push! (field w fixed) (Fixed :value v :handle handle))
       v)))
 
@@ -574,6 +574,7 @@
 (const LENGTHS (: 1 u32))
 (defn elements [(e i64)] (-> u32) (cast u32 (+ 2 e)))
 (const KLASSES (: 20 u32))
+(const CONSTANTS (: 21 u32))     ; the references the code has, which nobody but a collector writes
 (defn field-group [(handle i64)] (-> u32) (if (< handle 0) ANYTHING (cast u32 (+ 32 handle))))
 ;;; Of what may be anywhere, such as what Unsafe touches: nothing is said of it.
 (const ANYTHING (: 0 u32))
@@ -588,6 +589,12 @@
 (defn certified! [(b (ptr Build)) (v u32) (group u32) (bytes i64) (grants u32)] (-> u32)
   (when (!= group ANYTHING) (cir/access! (.f b) v HEAP group (: 0 u32) (cast u32 bytes) grants))
   v)
+
+;;; What the array `v` is known to have for elements, as JavaKind numbers it, or -1.
+(defn held-in [(b (ptr Build)) (v u32)] (-> i64)
+  (let [sure (class-of b v)
+        t (if (>= sure 0) sure (bound-of b v))]
+    (if (< t 0) -1 (ask/ask (.asker b) ask/HOLDS t 0))))
 
 (defn not-null! [(b (ptr Build)) (at i64) (a u32)] (-> void)
   (when (and (!= (cir/resolve (.f b) a) (.receiver b)) (< (class-of b a) 0))
@@ -763,8 +770,8 @@
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
         (mut live) (live-at b at)
         vm (.vm b)]
-    (cpu/trap! (mut code) (p/cast u64 why) (.pending vm) (p/cast u64 guess) (.wrong vm) (.uncommon vm))
-    (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING :lands UNSEEN)
+    (cpu/trap! (mut code) (p/cast u64 guess) (.wrong vm))
+    (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how why :result cop/T-VOID :register NOTHING :lands UNSEEN)
            (slice live) (slice code) [] [])
     (cir/unreachable! (.f b))
     (free! (mut code))

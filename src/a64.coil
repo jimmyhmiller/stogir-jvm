@@ -140,16 +140,20 @@
   (load! (mut out) (: 8 u32) THREAD page)
   (load-w! (mut out) ZR (: 8 u32) 0))
 
-;;; Back to the interpreter for `why`, which goes in the thread; and so does what was guessed
-;;; wrong, if it was a guess and not 0.
-(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (guess u64) (wrong i64) (uncommon u64)] (-> void)
+;;; Back to the interpreter: what was guessed wrong, if it was a guess and not 0, goes in the
+;;; thread, and a call follows of the method's exit for why that is, which `aim-trap!` fills in
+;;; where the call ends at `end`. There are many of these and few whys.
+(defn trap! [(out (mut (ArrayList u8))) (guess u64) (wrong i64)] (-> void)
   (when (!= guess 0)
-    (address! (mut out) (: 8 u32) guess)
+    (parts! (mut out) (: 8 u32) guess (if (< guess (: 65536 u64)) 1 4))
     (store! (mut out) (: 8 u32) THREAD wrong))
+  (word! (mut out) (: 0x94000000 u32)))                            ; bl
+(defn aim-trap! [(code (mut (ArrayList u8))) (end i64) (to i64)] (-> void) (aim! (mut code) (- end 4) to))
+;;; Such an exit, as if the VM were called from where this is: `why` goes in the thread.
+(defn exit! [(out (mut (ArrayList u8))) (why u64) (pending i64) (uncommon u64)] (-> void)
   (parts! (mut out) (: 8 u32) (& why (: 0xffffffff u64)) 2)
   (store-w! (mut out) (: 8 u32) THREAD pending)
-  (address! (mut out) (: 8 u32) uncommon)
-  (blr! (mut out) (: 8 u32)))
+  (go! (mut out) uncommon))
 
 ;;; A call of `entry` by the stub made by `vm-call!`.
 (defn call-vm! [(out (mut (ArrayList u8))) (stub u64) (entry u64)] (-> void)

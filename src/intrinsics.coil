@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [number-of leaf-call! class-of bound-of elements WRITES Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
+(import "jvm.build" :use [held-in number-of leaf-call! class-of bound-of elements WRITES Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -772,12 +772,6 @@
       (some! b over slow)
       (meet! b (mut m) result (objects/mirror! b over)))
     (call! b s h slow (mut m) result)))
-
-;;; What the array `v` is known to have for elements, as JavaKind numbers it, or -1.
-(defn held-in [(b (ptr Build)) (v u32)] (-> i64)
-  (let [sure (class-of b v)
-        t (if (>= sure 0) sure (bound-of b v))]
-    (if (< t 0) -1 (ask/ask (.asker b) ask/HOLDS t 0))))
 
 ;;; `bytes` bytes, at once, from the first on and as many up to the last: all are read before any
 ;;; is written, as the one may lie over the other.

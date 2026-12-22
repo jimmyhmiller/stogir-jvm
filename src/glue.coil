@@ -304,6 +304,7 @@
           (for [at leaves] (cpu/aim-jump! (mut code) at (len code)))
           (cpu/leave-method! (mut code) frame (.unwind vm)))
         (free! (mut landings))
+        (exits! b table body (mut code))
         (site! (mut sites) (mut count) MARK (len code) (.deopt-entry vm))
         (cpu/taken-away! (mut code) (.deopt vm))
         ; HotSpot wants another for the calls of method handles.
@@ -330,13 +331,35 @@
           (free! (mut leaves))
           words)))))
 
+;;; Whether a stop is a trap, which nothing comes back from.
+(defn trap? [(b (ptr build/Build)) (poll build/Poll)] (-> bool)
+  (and (= (.kind poll) build/TRAP) (= (cast i64 (.ty (cir/val (.f b) (.call poll)))) cop/T-VOID)))
+
+;;; The exits of the method, one for each reason its traps have, which call them.
+(defn exits! [(b (ptr build/Build)) (table (ptr maps/Table)) (body i64) (code (mut (ArrayList u8)))] (-> void)
+  (let [vm (.vm b)
+        (mut whys) (ArrayList::new [i64] (malloc-allocator))
+        (mut at) (ArrayList::new [i64] (malloc-allocator))]
+    (for [s (.sites table)]
+      (let [poll (get (.polls (.whole b)) (cast i64 (.site s)))]
+        (when (trap? b poll)
+          (let [(mut k) 0]
+            (while (and (< k (len whys)) (!= (get whys k) (.how poll))) (set! k (+ k 1)))
+            (when (= k (len whys))
+              (push! (mut whys) (.how poll))
+              (push! (mut at) (len code))
+              (cpu/exit! (mut code) (p/cast u64 (.how poll)) (.pending vm) (.uncommon vm)))
+            (cpu/aim-trap! (mut code) (+ body (.at s)) (get at k))))))
+    (free! (mut whys))
+    (free! (mut at))))
+
 ;;; How much of the code, `all` bytes, comes before the first trap. Traps are cold, and what is
 ;;; cold is put last: this is about how much there is that runs.
 (defn before-traps [(b (ptr build/Build)) (table (ptr maps/Table)) (body i64) (all i64)] (-> i64)
   (let [(mut first) all]
     (for [s (.sites table)]
       (let [poll (get (.polls (.whole b)) (cast i64 (.site s)))]
-        (when (and (= (.kind poll) build/TRAP) (= (cast i64 (.ty (cir/val (.f b) (.call poll)))) cop/T-VOID))
+        (when (trap? b poll)
           (set! first (min first (+ body (.at s)))))))
     first))
 
