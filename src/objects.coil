@@ -112,12 +112,13 @@
         across (cir/new-block! f)
         some (cir/new-block! f)
         old (cir/new-block! f)
-        clean (cir/new-block! f)
-        apart (cir/op2! f cop/OP-LSHR cop/T-I64 (cir/op2! f cop/OP-XOR cop/T-I64 p v 0 0) (long! b (.region-shift vm)) 0 0)]
-    (cir/condbr! f (icmp! b cir/P-EQ apart (long! b 0)) on across)
-    (cir/set-block! f across)
+        clean (cir/new-block! f)]
+    ; Null first: past that `v` is what its word stands for, with nothing to choose.
     (cir/condbr! f (icmp! b cir/P-EQ v (long! b 0)) on some)
     (cir/set-block! f some)
+    (let [apart (cir/op2! f cop/OP-LSHR cop/T-I64 (cir/op2! f cop/OP-XOR cop/T-I64 p v 0 0) (long! b (.region-shift vm)) 0 0)]
+      (cir/condbr! f (icmp! b cir/P-EQ apart (long! b 0)) on across))
+    (cir/set-block! f across)
     (let [card (card! b at)]
       (cir/condbr! f (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 card 0 1 false) (long! b (.young vm))) on old)
       (cir/mark-cold! f old)
@@ -515,7 +516,9 @@
       (cir/set-block! f elsewhere)
       (cir/def-var! f r no)
       (cir/condbr! f (icmp! b cir/P-EQ where (long! b cache)) search join))
-    ; Interfaces, and what is too deep: all that `k` extends of those, one by one.
+    ; Interfaces, and what is too deep: all that `k` extends of those, one by one. Seldom, as
+    ; what was found last is found at once.
+    (for [seldom [search head look next found]] (cir/mark-cold! f seldom))
     (cir/set-block! f search)
     (let [all (cir/load-mem! f cop/T-I64 k (.supers vm) 8 false)
           n (cir/load-mem! f cop/T-I64 all (.supers-length vm) 4 true)]
