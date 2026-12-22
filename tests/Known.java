@@ -96,6 +96,29 @@ public class Known {
         int a = 5; Object o = "o"; byte b = 3;
         Plain copy() { try { return (Plain) clone(); } catch (CloneNotSupportedException e) { throw new AssertionError(e); } }
     }
+    static final Object[] LENGTHS = {new int[3], new byte[5], new Object[2], new String[0][1], "none", null, new double[7], new boolean[1], 5, new long[9]};
+    static final Class<?>[] KINDS = {int.class, void.class, int[].class, Object[].class, String.class, Runnable.class, String[][].class, boolean.class, Known.class};
+    static int length(Object x) {
+        try { return Array.getLength(x); } catch (IllegalArgumentException e) { return -e.getMessage().length(); } catch (NullPointerException e) { return -1; }
+    }
+    // Of many classes, some with a hashCode of their own, and some that have no hash yet or are locked.
+    static final class Own { final int x; Own(int x) { this.x = x; } @Override public int hashCode() { return x * 7; } }
+    static final class Next { } static class Other { } static final class Under extends Other { }
+    static int hash(Object x) { return x == null ? 0 : x.hashCode(); }
+    static final Object[] SEEN = {new Next(), new Other(), new Under(), new Object(), new int[2], "s", 5, new Own(3), 2.5, new Plain()};
+    static int hashes(Object o, int round) {
+        Object x = SEEN[round % SEEN.length];
+        int first = hash(x), again = hash(x), wrong = 0;
+        if (first != again) wrong++;
+        if (!(x instanceof Own || x instanceof String || x instanceof Number) && first != System.identityHashCode(x)) wrong++;
+        synchronized (x) { if (hash(x) != first) wrong++; }
+        Object n = (round & 1) == 0 ? new Next() : new Under();
+        System.identityHashCode(round % 3 == 0 ? n : x);
+        if (hash(n) != System.identityHashCode(n)) wrong++;
+        if (hash(new Own(round)) != round * 7) wrong++;
+        if (wrong != 0) throw new AssertionError("hash of " + x.getClass() + " in round " + round);
+        return hash(o);
+    }
     static long objects(long h, Object o, int round) {
         h = mix(h, o.getClass().getName().hashCode());
         int hash = System.identityHashCode(o);
@@ -106,6 +129,10 @@ public class Known {
         h = mix(h, same ? 1 : 0); h = mix(h, System.identityHashCode(null));
         Plain q = p.copy();
         h = mix(h, q.a + q.b + (q.o == p.o ? 1 : 0) + (q != p ? 1 : 0));
+        h = mix(h, hashes(o, round) == o.hashCode() ? 1 : 0); h = mix(h, hashes(p, round) == own ? 1 : 0);
+        h = mix(h, length(LENGTHS[round % LENGTHS.length])); h = mix(h, length(new Object[round & 15])); h = mix(h, length(o));
+        for (Class<?> k : KINDS) h = mix(h, (k.isArray() ? 1 : 0) + (k.isPrimitive() ? 2 : 0));
+        h = mix(h, (KINDS[round % KINDS.length].isArray() ? 1 : 0) + (int[].class.isArray() ? 2 : 0) + (int.class.isPrimitive() ? 4 : 0) + (Object.class.isArray() ? 8 : 0));
         Class<?> c = TYPES[round % TYPES.length];
         h = mix(h, c.isInstance(o) ? 1 : 0); h = mix(h, c.isInstance(null) ? 1 : 0);
         return mix(h, Thread.currentThread() == MAIN ? 1 : 0);

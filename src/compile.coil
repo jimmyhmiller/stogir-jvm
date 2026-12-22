@@ -449,7 +449,9 @@
     (calls/begun! b s)
     ; What is left where the tests end: the call by class. Or there were none.
     (when (= (.rest plan) inlining/CALL)
-      (meet! b (mut meet) result (calls/java-call! b s (.handle (.callee s)) (if (= (.op s) 185) INTERFACE VIRTUAL))))
+      (if (intrinsics/hash-by-class? b s)
+          (intrinsics/hash-by-class! b s (mut meet) result)
+          (meet! b (mut meet) result (calls/java-call! b s (.handle (.callee s)) (if (= (.op s) 185) INTERFACE VIRTUAL)))))
     (when (> n (len blocks)) (this-way! b s (get (.ways plan) 0) (mut meet) result))
     (for [i (range 0 (len blocks))]
       (when (= (first-like (slice (.ways plan)) i) i)

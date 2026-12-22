@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Joining meet! enter! object-of Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
+(import "jvm.build" :use [Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -39,6 +39,9 @@
 (const BOXED 23)     ; the object that valueOf gives for a number
 (const FIXED 20)     ; whether the reference is known now
 (const ODDS 22)      ; what is given, 0 or 1, of which there are counts so far: made in compile.coil
+(const LENGTH-OF 24) ; how long what may be an array is
+(const IS-ARRAY 25)  ; whether a class is one of arrays
+(const IS-WORD 26)   ; whether it is int or the like, which no object is of
 (const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
 
 (defn table! [(a (ptr ask/Asker))] (-> (ArrayList Known))
@@ -106,6 +109,9 @@
     (known! (mut t) a "java/lang/invoke/MethodHandleImpl" ".isCompileConstant(Ljava/lang/Object;)Z" FIXED 0 0)
     (known! (mut t) a "java/lang/invoke/MethodHandleImpl" ".profileBoolean(Z[I)Z" ODDS 0 0)
     (known! (mut t) a "java/lang/Class" ".isInstance(Ljava/lang/Object;)Z" INSTANCE 0 0)
+    (known! (mut t) a "java/lang/Class" ".isArray()Z" IS-ARRAY 0 0)
+    (known! (mut t) a "java/lang/Class" ".isPrimitive()Z" IS-WORD 0 0)
+    (known! (mut t) a "java/lang/reflect/Array" ".getLength(Ljava/lang/Object;)I" LENGTH-OF 0 0)
     (let [referent (ask/needed a ask/OFFSET "java.lang.ref.Reference.referent")]
       (known! (mut t) a "java/lang/ref/Reference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent)
       (known! (mut t) a "java/lang/ref/PhantomReference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent))
@@ -170,6 +176,8 @@
                 (= how MAKE) (make! b s h (mut m) result)
                 (= how MAKE-ARRAY) (make-array! b s h (mut m) result)
                 (= how CLONE) (clone! b s h (mut m) result)
+                (= how LENGTH-OF) (length-of! b s h (mut m) result)
+                (= how IS-ARRAY) (is-array! b s (mut m) result)
                 (= how INSTANCE) (instance! b s h (mut m) result)
                 (= how BOXED) (let [was (calls/args-back! b s)
                                     v (objects/box! b (.at s) h (arg s 0))]
@@ -218,6 +226,7 @@
           (= how SWAP) (swap! b s k)
           (= how FENCE) (do (cir/op0! f cop/OP-FENCE cop/T-VOID (.imm k) 0) (cir/none))
           (= how CLASS) (objects/mirror! b (objects/klass! b (arg s 0)))
+          (= how IS-WORD) (as-int! b (icmp! b cir/P-EQ (klass-of! b (arg s 0) (.class-klass (.vm b))) (long! b 0)))
           (= how THREAD) (tracked! b (cir/load-mem! f cop/T-I64 (cir/load-mem! f cop/T-I64 (thread! b) (.imm k) 8 false) 0 8 false))
           (= how NOTHING) (cir/none)
           :else (panic "no way {} to do a method in place" how))))
@@ -262,17 +271,50 @@
 
 ;;; The hash in the header of an object that is not locked, if it was asked for before.
 (defn hash! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [slow (cold! b)]
+    (when (.static (.callee s)) (some! b (arg s 0) slow))
+    (hash-in! b s slow (mut m) result)
+    (call! b s h slow (mut m) result)))
+
+;;; The call `s` by class, of Object.hashCode: the same, if what the object's class has there
+;;; is that. Else, and if it has no hash yet, called.
+(defn hash-by-class! [(b (ptr Build)) (s (ptr calls/Site)) (m (mut Joining)) (result u32)] (-> void)
+  (let [slow (cold! b)
+        h (.handle (.callee s))
+        there (cir/load-mem! (.f b) cop/T-I64 (objects/klass! b (arg s 0)) (ask/ask (.asker b) ask/VTABLE h 0) 8 false)]
+    (need! b (icmp! b cir/P-EQ there (long! b (ask/ask (.asker b) ask/CODE-METHOD h 0))) slow)
+    (hash-in! b s slow (mut m) result)
+    (enter! (.f b) slow)
+    (meet! b (mut m) result (calls/java-call! b s h VIRTUAL))))
+(defn hash-by-class? [(b (ptr Build)) (s (ptr calls/Site))] (-> bool)
+  (let [i (if (= (.op s) 182) (found b (.handle (.callee s))) -1)]
+    (and (>= i 0) (= (.how (get (.intrinsics (.vm b)) i)) HASH))))
+
+(defn hash-in! [(b (ptr Build)) (s (ptr calls/Site)) (slow u32) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
-        vm (.vm b)
-        slow (cold! b)
-        o (arg s 0)]
-    (when (.static (.callee s)) (some! b o slow))
-    (let [mark (cir/load-mem! f cop/T-I64 o 0 8 false)
+        vm (.vm b)]
+    (let [mark (cir/load-mem! f cop/T-I64 (arg s 0) 0 8 false)
           hash (cir/op2! f cop/OP-AND cop/T-I64 (cir/op2! f cop/OP-LSHR cop/T-I64 mark (long! b (.hash-shift vm)) 0 0) (long! b (.hash-mask vm)) 0 0)]
       (need! b (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 mark (long! b 3) 0 0) (long! b 1)) slow)
       (some! b hash slow)
-      (meet! b (mut m) result (as-int! b hash))
-      (call! b s h slow (mut m) result))))
+      (meet! b (mut m) result (as-int! b hash)))))
+
+;;; Of an array, its length; of anything else the method says that it is none.
+(defn length-of! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [slow (cold! b)
+        o (arg s 0)]
+    (some! b o slow)
+    (need! b (icmp! b cir/P-SLT (layout! b (objects/klass! b o)) (long! b 0)) slow)
+    (meet! b (mut m) result (objects/length! b o))
+    (call! b s h slow (mut m) result)))
+
+(defn is-array! [(b (ptr Build)) (s (ptr calls/Site)) (m (mut Joining)) (result u32)] (-> void)
+  (let [none (cir/new-block! (.f b))
+        klass (klass-of! b (arg s 0) (.class-klass (.vm b)))]
+    (some! b klass none)
+    (meet! b (mut m) result (as-int! b (icmp! b cir/P-SLT (layout! b klass) (long! b 0))))
+    (enter! (.f b) none)
+    (meet! b (mut m) result (int! b 0))))
 
 ;;; The VM's copy does all of it but what throws. It says how many it did, the other way
 ;;; round, if not all: from there on the method itself does it, or throws.

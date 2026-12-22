@@ -149,7 +149,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -456,6 +456,8 @@ public final class Glue extends JVMCIServiceLocator {
                     return c.equals(handles.get((int) a)) ? a : handle(c);
                 }
                 // Where HotSpot has method a, for code that is gone if the method is.
+                // Where in a class it says which method runs for a: how far into the class.
+                case VTABLE: return method(a).vtableEntryOffset(method(a).getDeclaringClass());
                 case CODE_METHOD: {
                     named.add((HotSpotResolvedObjectType) method(a).getDeclaringClass());
                     return placeOf(method(a));

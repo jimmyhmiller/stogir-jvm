@@ -63,6 +63,7 @@
 (const BOX 45)
 (const CACHE 46)
 (const LENGTH 47)
+(const VTABLE 48)
 (const TYPE-NAME 4)
 (const CODE 1)
 (const SIGNATURE 2)
