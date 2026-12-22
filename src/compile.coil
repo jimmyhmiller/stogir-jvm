@@ -171,7 +171,10 @@
 
 ;;; Whether the loop whose head is at `bci` polls once in so many rounds (jit/rounds.coil).
 (defn budgeted? [(b (ptr Build)) (bci i64)] (-> bool)
-  (and (.reducible (.loops b)) (loops/innermost? (field b loops) (block-of b bci))))
+  (and (.reducible (.loops b)) (and (loops/innermost? (field b loops) (block-of b bci)) (not (joins/peel? b bci)))))
+
+;;; Whether to `bci` is from the first round of a loop, written on its own, to those after it.
+(defn after-first? [(b (ptr Build)) (bci i64)] (-> bool) (and (= bci (.peeling b)) (get (.begun b) bci)))
 
 ;;; Whether from the instruction at `from` to `bci` is a way round a loop with a budget.
 (defn round? [(b (ptr Build)) (from i64) (bci i64)] (-> bool)
@@ -223,13 +226,15 @@
 ;;; budget polls when that is spent; any other way back polls each time.
 (defn go! [(b (ptr Build)) (from i64) (bci i64)] (-> void)
   (let [f (.f b)]
-    (when (and (get (.begun b) bci) (.reducible (.loops b))) (joins/around! b bci))
-    (if (round? b from bci)
+    (when (and (get (.begun b) bci) (and (.reducible (.loops b)) (not (after-first? b bci)))) (joins/around! b bci))
+    (cond
+      (after-first? b bci) (push! (field b edges) (Edge :block (edge! b) :to bci))
+      (round? b from bci)
         (let [r (rounds-of! b bci)]
           (rounds/round! f r)
           (poll! b bci)
           (rounds/again! f r))
-        (do (when (<= bci from) (poll! b bci))
+      :else (do (when (<= bci from) (poll! b bci))
             (let [to (if (budgeted? b bci) (rounds/entry (rounds-of! b bci)) (reach! b bci))]
               (if (late? b bci)
                   (push! (field b edges) (Edge :block (edge! b) :to bci))
@@ -244,10 +249,16 @@
 ;;; The block that an edge from `from` to `bci` goes to: one of its own if it may poll,
 ;;; written after the block being written ends.
 (defn target! [(b (ptr Build)) (from i64) (bci i64)] (-> u32)
-  (if (or (<= bci from) (round? b from bci))
+  (cond
+    (after-first? b bci)
+      (let [edge (cir/new-block! (.f b))]
+        (push! (field b edges) (Edge :block edge :to bci))
+        edge)
+    (or (<= bci from) (round? b from bci))
       (let [edge (cir/new-block! (.f b))]
         (push! (field b unwritten) (Unwritten :block edge :from from :to bci))
         edge)
+    :else
       (let [to (if (budgeted? b bci) (rounds/entry (rounds-of! b bci)) (reach! b bci))]
         (if (late? b bci)
             (let [edge (cir/new-block! (.f b))]
@@ -664,6 +675,10 @@
     (set! (.held b) (get (.helds b) bci))
     (for [i (range 0 (width b))] (set! (field (field b kinds) slots) i (get (.entered b) (+ (* bci (width b)) i))))
     (set! (field b begun) bci true)
+    (set! (.round b) (if (in-peeled? b bci) 1 0))
+    (when (and (.reducible (.loops b)) (joins/peel? b bci))
+      (set! (.peeling b) bci)
+      (set! (.before b) (.size b)))
     (let [f (.f b) here (get (.blocks b) bci)]
       (cond (not (.reducible (.loops b))) (cir/set-block! f here)
             (budgeted? b bci) (let [r (rounds-of! b bci)]
@@ -671,7 +686,7 @@
                                 (write-head! b r bci)
                                 (cir/set-block! f here)
                                 (joins/carry! b bci))
-            :else (joins/arrive! b bci here (loops/head? (field b loops) (block-of b bci)))))
+            :else (joins/arrive! b bci here (and (loops/head? (field b loops) (block-of b bci)) (!= bci (.peeling b))))))
     (while (and on (not (declined? b)))
       (set! on (instruction! b at))
       (let [next (bc/next-at c at)]
@@ -709,7 +724,8 @@
                        :rounds (ArrayList::new [rounds/Rounds] heap) :leaves (ArrayList::new [u32] heap)
                        :holding (ArrayList::new [bool] heap) :unwritten (ArrayList::new [Unwritten] heap)
                        :edges (ArrayList::new [Edge] heap) :direct (ArrayList::new [bool] heap)
-                       :begun (ArrayList::new [bool] heap) :carried (ArrayList::new [Carried] heap))]
+                       :begun (ArrayList::new [bool] heap) :carried (ArrayList::new [Carried] heap)
+                       :peeling -1 :before 0 :peeled (ArrayList::new [i64] heap) :round 0)]
     (when (or (> (len (.handlers m)) 0) (!= (.locked m) 0)) (set! (.catches whole) true))
     (for [_ (range 0 n)] (do (push! (mut (.blocks b)) (cir/none)) (push! (mut (.direct b)) false) (push! (mut (.begun b)) false) (push! (mut (.depths b)) -1) (push! (mut (.helds b)) 0)))
     (extend-zeroed! (mut (.entered b)) (* n w))
@@ -774,6 +790,7 @@
   (free! (field b direct))
   (free! (field b begun))
   (free! (field b carried))
+  (free! (field b peeled))
   (free! (field b vars))
   (bc/free-kinds! (field b kinds))
   (free! (field b work)))
@@ -856,12 +873,51 @@
 (defn next! [(b (ptr Build))] (-> i64)
   (let [n (len (.work b))
         (mut first) 0]
+    ; Of a loop whose first round is being written all of it before anything it goes on to: the
+    ; other rounds go there too.
     (for [k (range 1 n)]
-      (when (< (order-of b (get (.work b) k)) (order-of b (get (.work b) first))) (set! first k)))
+      (let [x (get (.work b) k) y (get (.work b) first)
+            in-x (in-current? b x) in-y (in-current? b y)]
+        (when (or (and in-x (not in-y)) (and (= in-x in-y) (< (order-of b x) (order-of b y)))) (set! first k))))
     (let [bci (get (.work b) first)]
       (set! (field b work) first (get (.work b) (- n 1)))
       (pop! (field b work))
       bci)))
+;;; Whether `bci` is in the loop with its head at `head`, one with no other in it; in the one
+;;; whose first round is being written, or the last of which it was; or in any of those.
+(defn in-loop? [(b (ptr Build)) (bci i64) (head i64)] (-> bool) (= (loops/within (field b loops) (block-of b bci)) (block-of b head)))
+(defn in-current? [(b (ptr Build)) (bci i64)] (-> bool)
+  (let [n (len (.peeled b))]
+    (cond (>= (.peeling b) 0) (in-loop? b bci (.peeling b))
+          (> n 0) (in-loop? b bci (get (.peeled b) (- n 1)))
+          :else false)))
+(defn in-peeled? [(b (ptr Build)) (bci i64)] (-> bool)
+  (let [(mut yes) false]
+    (for [h (.peeled b)] (when (in-loop? b bci h) (set! yes true)))
+    yes))
+
+;;; If the first round of a loop is all written, on with the loop itself: from the ways round.
+(defn rounds-after! [(b (ptr Build))] (-> void)
+  (let [head (.peeling b)
+        (mut left) false
+        (mut round) false]
+    (for [x (.work b)] (when (in-current? b x) (set! left true)))
+    (for [e (.edges b)] (when (= (.to e) head) (set! round true)))
+    (when (not left)
+      (set! (.peeling b) -1)
+      (push! (field b peeled) head)
+      (when round
+        ; What the first round took is not to be missing in those that count.
+        (grow! b (- (.before b) (.size b)))
+        (for [x (range 0 (len (.blocks b)))]
+          (when (and (get (.leaders b) x) (in-loop? b x head))
+            (set! (field b blocks) x (cir/none))
+            (set! (field b begun) x false)
+            (set! (field b direct) x false)))
+        ; What is on the stack there, and of what kinds the locals are, is as it was.
+        (set! (field b blocks) head (cir/new-block! (.f b)))
+        (when (budgeted? b head) (rounds-of! b head) (do))
+        (push! (field b work) head)))))
 (defn order-of [(b (ptr Build)) (bci i64)] (-> i64) (get (.order (.loops b)) (block-of b bci)))
 
 ;;; From `bci` on, and all that is reached from there. Of it `.reason b` says why it could
@@ -870,5 +926,6 @@
   (go! b -1 bci)
   (write-unwritten! b)
   (while (and (> (len (.work b)) 0) (not (declined? b)))
-    (block! b (next! b)))
+    (block! b (next! b))
+    (when (>= (.peeling b) 0) (rounds-after! b)))
   (when (not (declined? b)) (give-loops! b)))

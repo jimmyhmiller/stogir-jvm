@@ -535,6 +535,7 @@
       (set! builds (+ builds 1))
       (when (= builds BUILDS) (set! (.spares what) false))
       (set! words (once! c a vm what bci inlining)))
+    (telling/say-builds a builds known (.spares what))
     words))
 
 ;;; That, unless an object has to be made that was not: then that is in `needed`, and this is 0.

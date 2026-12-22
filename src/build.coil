@@ -243,6 +243,10 @@
    (direct (ArrayList bool))       ; by bci, whether something goes straight to the block there
    (begun (ArrayList bool))        ; and whether that is being written, or is: who goes there now goes round a loop
    (carried (ArrayList Carried))
+   (peeling i64)                   ; the head of the loop whose first round is being written on its own, or -1
+   (before i64)                    ; how much was inlined when that was begun
+   (peeled (ArrayList i64))        ; the heads of those of which that is done
+   (round i64)                     ; 1 while the rounds after such a one are written, otherwise 0
    (vars (ArrayList u32))          ; by slot and kind
    (kinds bc/Kinds)
    (work (ArrayList i64))])        ; blocks to be compiled
@@ -665,7 +669,7 @@
 ;;; The instruction at `at`, told from the same one inlined elsewhere.
 (defn site-of [(b (ptr Build)) (at i64)] (-> u64)
   (let [above (if (inlined? b) (site-of (.caller b) (.call-at b)) (: 0 u64))]
-    (+ (* (+ (* above (: 0x9E3779B97F4A7C15 u64)) (cast u64 (+ (.handle (.method b)) 1))) (: 0xD6E8FEB86659FD93 u64)) (cast u64 at))))
+    (+ (* (+ (* above (: 0x9E3779B97F4A7C15 u64)) (cast u64 (+ (.handle (.method b)) 1))) (: 0xD6E8FEB86659FD93 u64)) (cast u64 (+ at (* 1000000 (.round b)))))))
 
 (const NOTHING (: 255 u32))       ; the register of a call that gives nothing back
 

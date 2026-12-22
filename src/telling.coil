@@ -26,6 +26,13 @@
     (free! (mut caller))
     (free! (mut root))))
 
+;;; The method was built `builds` times, `needed` things being told of by then.
+(defn say-builds [(a (ptr ask/Asker)) (builds i64) (needed i64) (spares bool)] (-> void)
+  (when (and (> builds 1) (told? c"STOGIR_JVM_OBJECTS"))
+    (let [(mut root) (ask/bytes a ask/NAME 0)]
+      (ask/say a (format (malloc-allocator) "builds: {} | {} times, {} told of{}" (text-of (slice root)) builds needed (if spares "" ", and everything is made")))
+      (free! (mut root)))))
+
 ;;; Object `x` is made at `at`, because of the instruction there, or of `why`.
 (defn say-made [(b (ptr Build)) (at i64) (x Unmade) (why String)] (-> void)
   (when (told? c"STOGIR_JVM_OBJECTS")

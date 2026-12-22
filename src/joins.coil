@@ -12,6 +12,10 @@
 ;;; has at the ends of the others is taken to be what it has every round, and each way round is
 ;;; seen to be so once it is written. If one is not, the method is built again, told of it: the
 ;;; slot then has an object that is another every round, or if it cannot, one that is made.
+;;;
+;;; Often a slot has something from elsewhere where the loop begins, and one that is not made
+;;; at the end of every round. Then the first round is written on its own (`peel?`), and the
+;;; loop begins after it, with only such as are not made.
 (module jvm.joins)
 (import "coil.primitive" :as p)
 (import "coil.alloc" :use [malloc-allocator])
@@ -20,6 +24,7 @@
 (import "native.cir-ops" :as cop)
 (import "jvm.bytecode" :as bc)
 (import "jvm.objects" :as objects)
+(import "native-backend.jit.loops" :as loops)
 (import "jvm.build" :use [Build Joining Edge Carried Unmade Part Unwritten enter! edge! code-of locals depth top kind-at inlined? bit-set? live-at var-of now unmade-of site-of part-kind
                           long! is-one-of! give! type-of])
 
@@ -244,6 +249,23 @@
   (cir/def-var! (.f b) (.self u) (.value u))
   (cir/def-var! (.f b) var (.value u)))
 
+;;; Whether the loop with its head at `bci` is one whose first round is to be written on its
+;;; own, and is not yet.
+(defn peel? [(b (ptr Build)) (bci i64)] (-> bool)
+  (let [(mut yes) (and (> (len (.needed (.vm b))) 0) (loops/innermost? (field b loops) (get (.block-at b) bci)))]
+    (when yes (for [h (.peeled b)] (when (= h bci) (set! yes false))))
+    (and yes (told-of? b (peel-key b bci)))))
+(defn peel-key [(b (ptr Build)) (bci i64)] (-> u64) (mixed (site-of b (- bci (* 1000000 (.round b)))) 2000003))
+
+;;; That told, if it can be: how much there is already of a method that may have it.
+(const ROOM 60000)
+(defn tell-peel! [(b (ptr Build)) (bci i64)] (-> bool)
+  (let [key (peel-key b bci)
+        yes (and (loops/innermost? (field b loops) (get (.block-at b) bci))
+                 (and (< (len (.values (.f b))) ROOM) (not (told-of? b key))))]
+    (when yes (tell! b key))
+    yes))
+
 ;;; Block `block`, where ways that `edges` has the ends of meet before the instruction at
 ;;; `bci`, begun: `b` has the slots as they are there. Others come later if a `loop` begins there.
 (defn arrive! [(b (ptr Build)) (bci i64) (block u32) (loop bool)] (-> void)
@@ -290,6 +312,18 @@
         (mut is) (ArrayList::new [i64] heap)
         (mut vars) (ArrayList::new [u32] heap)
         (mut values) (ArrayList::new [u32] heap)]
+    ; What the head has made is so for the first round only, it may be.
+    (let [(mut other) false]
+      (for [i (range 0 n)]
+        (let [c (get (.carried b) i)]
+          (when (and (= (.head c) bci) (not other))
+            (let [u (has b c)]
+              (when (>= u 0)
+                (if (< (.is c) 0)
+                    (set! other true)
+                    (let [x (get (.unmade w) (.is c)) y (get (.unmade w) u)]
+                      (when (or (!= (.type x) (.type y)) (!= (.box x) (.box y))) (set! other true)))))))))
+      (when (and other (tell-peel! b bci)) (do)))
     ; The head has them made, or what is in them.
     (for [i (range 0 n)]
       (let [c (get (.carried b) i)
