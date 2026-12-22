@@ -3,6 +3,7 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :use [Site])
 (import "jvm.build" :use [Build inlined?])
@@ -27,7 +28,7 @@
         c (.callee s)
         (mut ways) (ArrayList::new [Way] (malloc-allocator))
         (mut rest) NEVER]
-    (if (or (.static c) (or (= (.op s) 183) (.bound c)))
+    (if (or (.static c) (or (= (.op s) bc/INVOKESPECIAL) (.bound c)))
         (push! (mut ways) (Way :klass 0 :method (.handle c)))
         (let [only (if (= (.op s) 182) (ask/ask a ask/ONLY (.handle c) 0) -1)]
           (if (>= only 0)
@@ -62,6 +63,10 @@
 (const LIMIT 8000)
 (const DEEPEST 15)
 (const OFTEN 100)
+;;; How many methods made of LambdaForms are gone through to what they were made for, and how
+;;; often the same (MaxForceInlineLevel).
+(const FORMS 100)
+(const SAME-FORM 8)
 
 ;;; Whether `method`, called at `at` in `b`, is inlined.
 (defn inlined-there? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
@@ -70,14 +75,24 @@
     (cond (not (.inlining (.whole b))) false
           (< size 0) false
           (> (+ (.size (.whole b)) size) LIMIT) false
+          (= (ask/ask a ask/CALLEE-FACT method 6) 1) (and (< (forms b) FORMS) (<= (times b method) SAME-FORM))
           (or (> (deep b) DEEPEST) (> (times b method) 1)) false
           (= (ask/ask a ask/CALLEE-FACT method 4) 1) true
-          :else (let [count (ask/ask a ask/EXECUTIONS (.handle (.method b)) at)]
+          :else (let [count (executions b at)]
                   (cond (<= size 6) true
                         (= count 0) false
                         (<= size SMALL) true
                         :else (and (<= size LARGE) (> count OFTEN)))))))
 
-(defn deep [(b (ptr Build))] (-> i64) (if (inlined? b) (+ 1 (deep (.caller b))) 0))
+;;; How often the call at `at` was run. What a LambdaForm was made for shares its method with
+;;; the like of it: its call is as frequent as that of it.
+(defn executions [(b (ptr Build)) (at i64)] (-> i64)
+  (if (and (.form (.method b)) (inlined? b))
+      (executions (.caller b) (.call-at b))
+      (ask/ask (.asker b) ask/EXECUTIONS (.handle (.method b)) at)))
+
+;;; How many methods this one is inlined into, but for those of LambdaForms; and how many are.
+(defn deep [(b (ptr Build))] (-> i64) (if (inlined? b) (+ (if (.form (.method b)) 0 1) (deep (.caller b))) 0))
+(defn forms [(b (ptr Build))] (-> i64) (+ (if (.form (.method b)) 1 0) (if (inlined? b) (forms (.caller b)) 0)))
 (defn times [(b (ptr Build)) (method i64)] (-> i64)
   (+ (if (= (.handle (.method b)) method) 1 0) (if (inlined? b) (times (.caller b) method) 0)))

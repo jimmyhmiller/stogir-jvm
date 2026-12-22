@@ -24,12 +24,13 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
+(import "jvm.handles" :as handles)
 (import "jvm.inlining" :as inlining)
 (import "jvm.intrinsics" :as intrinsics)
 (import "jvm.locks" :as locks)
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -242,6 +243,10 @@
         no (target! b at on)]
     (cir/condbr! (.f b) c yes no)))
 
+;;; The conditional branch at `at` where it is known which way it goes: to its target?
+(defn goes! [(b (ptr Build)) (at i64) (there bool)] (-> void)
+  (go! b at (if there (bc/target (code-of b) at) (bc/next-at (code-of b) at))))
+
 (defn switch! [(b (ptr Build)) (at i64)] (-> void)
   (let [f (.f b)
         heap (malloc-allocator)
@@ -292,14 +297,24 @@
     (if (not (.known callee))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
         (let [(mut s) (calls/site! b at op callee)
-              on (if (.nothing callee)
-                     (do (calls/begun! b (mut s)) true)
-                     (let [(mut plan) (inlining/plan b (mut s))
-                           on (go-ways! b (mut s) (mut plan))]
-                       (free! (mut (.ways plan)))
-                       on))]
+              m (handles/target b (mut s))
+              on (if (and (>= m 0) (or (>= (intrinsics/found b m) 0) (inlining/inlined-there? b at m)))
+                     (let [(mut to) (handles/straight b (mut s) m)
+                           on (made! b (mut to))]
+                       (calls/free-site! (mut to))
+                       on)
+                     (made! b (mut s)))]
           (calls/free-site! (mut s))
           on))))
+
+;;; The call `s`, one way or another. Whether the code goes on after it.
+(defn made! [(b (ptr Build)) (s (ptr calls/Site))] (-> bool)
+  (if (.nothing (.callee s))
+      (do (calls/begun! b s) true)
+      (let [(mut plan) (inlining/plan b s)
+            on (go-ways! b s (mut plan))]
+        (free! (mut (.ways plan)))
+        on)))
 
 ;;; The call by each way it may go, and on where they meet.
 (defn go-ways! [(b (ptr Build)) (s (ptr calls/Site)) (plan (ptr inlining/Plan))] (-> bool)
@@ -332,6 +347,7 @@
     (if (= (.block meet) (cir/none))
         false
         (do (cir/set-block! f (.block meet))
+            (cir/seal! f (.block meet))      ; each way it goes is there
             (when (!= k bc/VOID) (give! b k (cir/use-var! f result)))
             true))))
 
@@ -339,7 +355,7 @@
 (defn one-way! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
   (cond (intrinsics/done! b s h (mut m) result) (do)
         (inlining/inlined-there? b (.at s) h) (inline! b s h (mut m) result)
-        :else (calls/meet! b (mut m) result (calls/java-call! b s h (if (.static (.callee s)) STATIC SPECIAL)))))
+        :else (calls/meet! b (mut m) result (calls/call! b s h))))
 
 ;;; The method `h` here instead of a call of it.
 (defn inline! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
@@ -421,15 +437,28 @@
       (and (>= op bc/I2L) (<= op bc/I2S)) (convert! b op)
       (and (>= op bc/LCMP) (<= op bc/DCMPG)) (compare! b op)
       (and (>= op bc/IFEQ) (<= op bc/IFLE))
-        (let [x (take! b bc/INT)] (branch! b at (icmp! b (int-predicate (- op bc/IFEQ)) x (int! b 0))) (set! on false))
+        (let [x (take! b bc/INT) p (int-predicate (- op bc/IFEQ)) v (p/load (cir/val (.f b) (cir/resolve (.f b) x)))]
+          (if (and (= (cast i64 (.op v)) cop/OP-CONST) (or (= p cir/P-EQ) (= p cir/P-NE)))
+              (goes! b at (= (= (.imm v) 0) (= p cir/P-EQ)))
+              (branch! b at (icmp! b p x (int! b 0))))
+          (set! on false))
       (and (>= op bc/IF-ICMPEQ) (<= op 164))
         (let [y (take! b bc/INT) x (take! b bc/INT)] (branch! b at (icmp! b (int-predicate (- op bc/IF-ICMPEQ)) x y)) (set! on false))
       (or (= op bc/GOTO) (= op bc/GOTO-W)) (do (go! b at (bc/target c at)) (set! on false))
       (or (= op bc/TABLESWITCH) (= op bc/LOOKUPSWITCH)) (do (switch! b at) (set! on false))
       (or (= op bc/IFNULL) (= op bc/IFNONNULL))
-        (let [x (take! b bc/OBJECT)] (branch! b at (icmp! b (if (= op bc/IFNULL) cir/P-EQ cir/P-NE) x (long! b 0))) (set! on false))
+        (let [x (take! b bc/OBJECT)]
+          (if (>= (object-of b x) 0)
+              (goes! b at (= op bc/IFNONNULL))
+              (branch! b at (icmp! b (if (= op bc/IFNULL) cir/P-EQ cir/P-NE) x (long! b 0))))
+          (set! on false))
       (or (= op 165) (= op bc/IF-ACMPNE))
-        (let [y (take! b bc/OBJECT) x (take! b bc/OBJECT)] (branch! b at (icmp! b (if (= op 165) cir/P-EQ cir/P-NE) x y)) (set! on false))
+        (let [y (take! b bc/OBJECT) x (take! b bc/OBJECT) p (object-of b x) q (object-of b y)]
+          ; Those known are told apart by their handles.
+          (if (and (>= p 0) (>= q 0))
+              (goes! b at (= (= p q) (= op 165)))
+              (branch! b at (icmp! b (if (= op 165) cir/P-EQ cir/P-NE) x y)))
+          (set! on false))
       (and (>= op bc/IRETURN) (<= op bc/ARETURN)) (do (return! b (local-kind (- op (- bc/IRETURN bc/ILOAD)) bc/ILOAD)) (set! on false))
       (= op bc/RETURN) (do (return! b bc/VOID) (set! on false))
       (and (>= op bc/GETSTATIC) (<= op 181)) (set! on (objects/field! b at op))
@@ -663,6 +692,8 @@
 (defn rest! [(b (ptr Build)) (bci i64)] (-> void)
   (go! b -1 bci)
   (write-unwritten! b)
+  ; Unless it is gone back to, all that is known of the arguments is known there.
+  (when (not (loops/head? (field b loops) (block-of b bci))) (cir/seal! (.f b) (get (.blocks b) bci)))
   (while (and (> (len (.work b)) 0) (not (declined? b)))
     (let [next (get (.work b) (- (len (.work b)) 1))]
       (pop! (field b work))

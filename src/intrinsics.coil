@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! KLASSES READS KEPT])
+(import "jvm.build" :use [object-of Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -36,6 +36,7 @@
 (const CLONE 17)     ; of an array
 (const INSTANCE 18)  ; whether an object is of a class given so
 (const NOTHING 19)
+(const FIXED 20)     ; whether the reference is known now
 
 (defn table! [(a (ptr ask/Asker))] (-> (ArrayList Known))
   (let [(mut t) (ArrayList::new [Known] (malloc-allocator))
@@ -99,6 +100,7 @@
       (known! (mut t) a m ".currentThread()Ljava/lang/Thread;" THREAD 0 (ask/needed a ask/FIELD "JavaThread::_vthread"))
       (known! (mut t) a m ".currentCarrierThread()Ljava/lang/Thread;" THREAD 0 (ask/needed a ask/FIELD "JavaThread::_threadObj"))
       (known! (mut t) a m ".onSpinWait()V" NOTHING 0 0))
+    (known! (mut t) a "java/lang/invoke/MethodHandleImpl" ".isCompileConstant(Ljava/lang/Object;)Z" FIXED 0 0)
     (known! (mut t) a "java/lang/Class" ".isInstance(Ljava/lang/Object;)Z" INSTANCE 0 0)
     (known! (mut t) a "java/lang/reflect/Array" ".newArray(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-ARRAY 0 0)
     (memory! (mut t) a)
@@ -135,14 +137,19 @@
 
 ;;; Method `h` done for the call `s`, on to where the call's ways meet; false if it is to be
 ;;; called. What is not simple is left to the method itself, on a cold way.
-(defn done! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> bool)
+;;; Which of the table does the method `h`, or -1.
+(defn found [(b (ptr Build)) (h i64)] (-> i64)
   (let [id (ask/ask (.asker b) ask/CALLEE-FACT h 5)
-        (mut found) -1]
+        (mut at) -1]
     (when (!= id 0)
-      (for [i (range 0 (len (.intrinsics (.vm b))))] (when (= (.id (get (.intrinsics (.vm b)) i)) id) (set! found i))))
-    (if (< found 0)
+      (for [i (range 0 (len (.intrinsics (.vm b))))] (when (= (.id (get (.intrinsics (.vm b)) i)) id) (set! at i))))
+    at))
+
+(defn done! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> bool)
+  (let [i (found b h)]
+    (if (< i 0)
         false
-        (let [k (get (.intrinsics (.vm b)) found)
+        (let [k (get (.intrinsics (.vm b)) i)
               how (.how k)]
           (cond (= how HASH) (hash! b s h (mut m) result)
                 (= how COPY) (copy! b s h (mut m) result)
@@ -159,7 +166,8 @@
   (let [f (.f b)
         how (.how k)
         r (.result s)]
-    (cond (= how VALUE)
+    (cond (= how FIXED) (int! b (if (< (object-of b (arg s 0)) 0) 0 1))
+          (= how VALUE)
             (let [n (len (.values s)) ty (type-of r)]
               (cond (= n 1) (cir/op1! f (.op k) ty (arg s 0) (.imm k) 0)
                     (= n 2) (cir/op2! f (.op k) ty (arg s 0) (arg s 1) (.imm k) 0)
@@ -220,7 +228,7 @@
     x))
 (defn call! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (slow u32) (m (mut calls/Joining)) (result u32)] (-> void)
   (cir/set-block! (.f b) slow)
-  (calls/meet! b (mut m) result (calls/java-call! b s h (if (.static (.callee s)) STATIC SPECIAL))))
+  (calls/meet! b (mut m) result (calls/call! b s h)))
 ;;; On if `c`; else to `slow`.
 (defn need! [(b (ptr Build)) (c u32) (slow u32)] (-> void)
   (let [on (cir/new-block! (.f b))]
@@ -269,6 +277,17 @@
 
 ;;; An object of a class that is ready, in the thread's own piece of the heap.
 (defn make! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+  (let [c (object-of b (arg s 1))
+        t (link/type-of-handle (.asker b) (if (< c 0) -1 (ask/ask (.asker b) ask/NAMED-TYPE c 0)))]
+    (if (= (.size t) 0)
+        (make-any! b s h (mut m) result)
+        (let [slow (cold! b)
+              o (objects/carve! b (long! b (.klass t)) (long! b (.size t)) slow)]
+          (objects/clear! b o t)
+          (objects/publish! b)
+          (calls/meet! b (mut m) result o)
+          (call! b s h slow (mut m) result)))))
+(defn make-any! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
   (let [f (.f b)
         vm (.vm b)
         slow (cold! b)

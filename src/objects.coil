@@ -9,7 +9,7 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
+(import "jvm.build" :use [Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -287,12 +287,14 @@
                                           (give! b (field-kind x) (known-value! b x)))
                   (= op 179) (let [v (take! b (field-kind x))] (field-store! b x (object! b (.owner x)) v))
                   (= op 180) (do (not-null! b at (peek b 0 bc/OBJECT))
-                                 (let [o (take! b bc/OBJECT)] (give! b (field-kind x) (field-load! b x o))))
+                                 (let [o (take! b bc/OBJECT)
+                                       y (link/field-of (.asker b) x (object-of b o))]
+                                   (give! b (field-kind x) (if (= (.constant y) 0) (field-load! b x o) (known-value! b y)))))
                   :else (do (not-null! b at (peek b 1 bc/OBJECT))
                             (let [v (take! b (field-kind x)) o (take! b bc/OBJECT)] (field-store! b x o v))))
             true))))
 
-;;; A static final field's value, which stays.
+;;; A field's value that stays.
 (defn known-value! [(b (ptr Build)) (x link/Field)] (-> u32)
   (let [k (field-kind x) v (.value x)]
     (cond (= k bc/INT) (int! b v)
@@ -406,20 +408,24 @@
   (cir/set-block! (.f b) (.join m))
   (tracked! b (cir/use-var! (.f b) (.var m))))
 
+;;; The fields of `o`, just made, of class `t`, zero: a half word that is left over, then
+;;; whole ones.
+(defn clear! [(b (ptr Build)) (o u32) (t link/Type)] (-> void)
+  (let [f (.f b)
+        first (after-klass b)
+        from (* 8 (/ (+ first 7) 8))]
+    (when (!= first from) (cir/store-mem! f o (long! b 0) first 4))
+    (when (> (.size t) from)
+      (cir/op1! f cop/OP-MEMZERO cop/T-VOID (cir/addi! f o from) (- (.size t) from) 0))))
+
 ;;; new. Whether the code goes on.
 (defn new! [(b (ptr Build)) (at i64)] (-> bool)
   (let [t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) bc/NEW)]
     (if (or (not (.known t)) (= (.size t) 0))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
-        (let [f (.f b)
-              klass [(long! b (.klass t))]
-              m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)
-              first (after-klass b)]
-          ; The fields, zero: a half word that is left over, then whole ones.
-          (when (!= (% first 8) 0) (cir/store-mem! f (.object m) (long! b 0) first 4))
-          (let [from (* 8 (/ (+ first 7) 8))]
-            (when (> (.size t) from)
-              (cir/op1! f cop/OP-MEMZERO cop/T-VOID (cir/addi! f (.object m) from) (- (.size t) from) 0)))
+        (let [klass [(long! b (.klass t))]
+              m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)]
+          (clear! b (.object m) t)
           (give! b bc/OBJECT (done! b m))
           true))))
 
@@ -547,10 +553,19 @@
   (let [k (klass! b o) of (long! b (.klass t))]
     (if (.leaf t) (icmp! b cir/P-EQ k of) (extends! b k of (long! b (.check t))))))
 
+;;; Whether the reference `o` is known, and of type `t`.
+(defn surely? [(b (ptr Build)) (o u32) (t link/Type)] (-> bool)
+  (let [h (object-of b o) a (.asker b)]
+    (and (.known t) (and (>= h 0) (= (ask/ask a ask/EXTENDS (ask/ask a ask/TYPE-OF h 0) (.handle t)) 1)))))
+
 ;;; checkcast (192) and instanceof (193). Whether the code goes on.
 (defn cast! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
+  (let [t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) op)]
+    (cond (not (surely? b (peek b 0 bc/OBJECT) t)) (ask-type! b at op t)
+          (= op 192) true
+          :else (do (take! b bc/OBJECT) (give! b bc/INT (int! b 1)) true))))
+(defn ask-type! [(b (ptr Build)) (at i64) (op i64) (t link/Type)] (-> bool)
   (let [f (.f b)
-        t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) op)
         o (peek b 0 bc/OBJECT)
         on (cir/new-block! f)
         some (cir/new-block! f)
@@ -564,6 +579,7 @@
           (if (= op 192) (check! b at ok (.cast-trap (.vm b))) (cir/def-var! f r ok))
           (cir/br! f on)))
     (cir/set-block! f on)
+    (cir/seal! f on)
     (when (= op 193)
       (take! b bc/OBJECT)
       (give! b bc/INT (as-int! b (cir/use-var! f r))))

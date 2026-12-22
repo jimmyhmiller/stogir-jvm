@@ -2,6 +2,7 @@
 ;;; method that is known, or by the class of the receiver, through an inline cache that
 ;;; HotSpot keeps.
 (module jvm.calls)
+(import "coil.primitive" :as p)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "native.cir" :as cir)
@@ -42,8 +43,9 @@
   (if (floating? (cast u8 k)) (op1! b cop/OP-BITCAST (type-of k) w 0) w))
 
 ;;; A call as it is to be made: the instruction, the method it names, what that takes, the
-;;; first a receiver if it has one, and the values, which are on the stack still.
-(defstruct Site [(at i64) (op i64) (callee link/Callee) (kinds (ArrayList u8)) (result i64) (values (ArrayList u32))])
+;;; first a receiver if it has one, and the values, which are on the stack still. `instead`
+;;; is the call the instruction makes, if this is what that comes to (handles.coil), or null.
+(defstruct Site [(instead (ptr Site)) (at i64) (op i64) (callee link/Callee) (kinds (ArrayList u8)) (result i64) (values (ArrayList u32))])
 
 ;;; That of the instruction at `at`, its receiver not null.
 (defn site! [(b (ptr Build)) (at i64) (op i64) (callee link/Callee)] (-> Site)
@@ -55,16 +57,25 @@
     (when (or (not static) (= op 182)) (not-null! b at (peek b (- n 1) bc/OBJECT)))
     (for [i (range 0 n)] (push! (mut values) (peek b (- n (+ i 1)) (cast i64 (get (.arguments s) i)))))
     (when (< n all) (push! (mut values) (object! b (.appendix callee))))
-    (Site :at at :op op :callee callee :kinds (.arguments s) :result (.result s) :values values)))
+    (Site :instead (p/cast (ptr Site) 0) :at at :op op :callee callee :kinds (.arguments s) :result (.result s) :values values)))
 
 (defn free-site! [(s (ptr Site))] (-> void)
   (free! (field s kinds))
   (free! (field s values)))
 
+;;; The call that the instruction makes.
+(defn itself [(s (ptr Site))] (-> (ptr Site)) (if (= (p/cast i64 (.instead s)) 0) s (.instead s)))
+
 ;;; The arguments off the stack: from here on the call is being done.
-(defn begun! [(b (ptr Build)) (s (ptr Site))] (-> void)
-  (let [n (if (= (.appendix (.callee s)) -1) (len (.kinds s)) (- (len (.kinds s)) 1))]
+(defn begun! [(b (ptr Build)) (site (ptr Site))] (-> void)
+  (let [s (itself site)
+        n (if (= (.appendix (.callee s)) -1) (len (.kinds s)) (- (len (.kinds s)) 1))]
     (for [i (range 0 n)] (take! b (cast i64 (get (.kinds s) (- n (+ i 1))))))))
+
+;;; The method `h` that `s` is of called: what it returns, none if nothing.
+(defn call! [(b (ptr Build)) (s (ptr Site)) (h i64)] (-> u32)
+  (let [i (itself s)]
+    (java-call! b i (if (= (p/cast i64 (.instead s)) 0) h (.handle (.callee i))) (if (.static (.callee i)) STATIC SPECIAL))))
 
 ;;; The call of method `handle`, by `how` (STATIC ...): what it returns, none if nothing.
 (defn java-call! [(b (ptr Build)) (s (ptr Site)) (handle i64) (how i64)] (-> u32)

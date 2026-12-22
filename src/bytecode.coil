@@ -90,6 +90,7 @@
 (const ARETURN 176)
 (const RETURN 177)
 (const GETSTATIC 178)
+(const INVOKESPECIAL 183)
 (const INVOKEDYNAMIC 186)
 (const NEW 187)
 (const WIDE 196)

@@ -43,6 +43,7 @@ import jdk.vm.ci.meta.JavaMethod;
 import jdk.vm.ci.meta.JavaType;
 import jdk.vm.ci.meta.JavaTypeProfile;
 import jdk.vm.ci.meta.JavaValue;
+import jdk.vm.ci.meta.MethodHandleAccessProvider;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.ResolvedJavaType;
 import jdk.vm.ci.meta.VMConstant;
@@ -137,9 +138,11 @@ public final class Glue extends JVMCIServiceLocator {
         static final int ENTRY_BCI = 1, MAX_LOCALS = 2, MAX_STACK = 3, IS_STATIC = 4, HANDLERS = 5, ID = 6, SYNCHRONIZED = 7,
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
-            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31;
+            TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
+        final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
         static final int CODE = 1, SIGNATURE = 2, NAME = 3;
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7, INTRINSIC = 8;
 
@@ -233,6 +236,22 @@ public final class Glue extends JVMCIServiceLocator {
                     case 4: return method(a).shouldBeInlined() ? 1 : 0;
                     // The VM's number for it if it is one it knows by name, or 0.
                     case 5: return method(a).intrinsicId();
+                    // Whether the JVM made it of a LambdaForm: all of it is there to be seen through.
+                    case 6: return form(method(a)) ? 1 : 0;
+                    // Which of the calls by a method handle it is: 1 invokeBasic, 2 linkToStatic,
+                    // 3 linkToSpecial, 4 linkToVirtual, 5 linkToInterface, or 0.
+                    case 7: {
+                        MethodHandleAccessProvider.IntrinsicMethod i = reflection().getMethodHandleAccess().lookupMethodHandleIntrinsic(method(a));
+                        if (i == null) return 0;
+                        switch (i) {
+                            case INVOKE_BASIC: return 1;
+                            case LINK_TO_STATIC: return 2;
+                            case LINK_TO_SPECIAL: return 3;
+                            case LINK_TO_VIRTUAL: return 4;
+                            case LINK_TO_INTERFACE: return 5;
+                            default: return 0;
+                        }
+                    }
                     default: throw new IllegalArgumentException("no fact " + b + " of a method that is called");
                 }
                 // The one method a call of a can go to as classes are now, or -1. When that
@@ -283,7 +302,7 @@ public final class Glue extends JVMCIServiceLocator {
                 case TYPE_FACT: {
                     HotSpotResolvedObjectType t = (HotSpotResolvedObjectType) handles.get((int) a);
                     switch ((int) b) {
-                        case 0: return unsafe.getLong(runtime.getMirror(t), ((Number) config.getFields().get("java_lang_Class::_klass_offset").value).longValue());
+                        case 0: named.add(t); return unsafe.getLong(runtime.getMirror(t), ((Number) config.getFields().get("java_lang_Class::_klass_offset").value).longValue());
                         // The size of one, if `new` makes one without more ado; else 0.
                         case 1: return t.isArray() || t.isInterface() || t.isAbstract() || !t.isInitialized()
                             || t.layoutHelper() <= 0 || (t.layoutHelper() & 1) != 0 ? 0 : t.instanceSize();
@@ -303,6 +322,39 @@ public final class Glue extends JVMCIServiceLocator {
                     ExceptionHandler h = method(a).getExceptionHandlers()[(int) (b >> 2)];
                     return (b & 3) == 0 ? h.getStartBCI() : (b & 3) == 1 ? h.getEndBCI() : h.getHandlerBCI();
                 }
+                // What field a of the object b holds, if that is so for good, or -1.
+                case HELD_FIELD: {
+                    HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) handles.get((int) a);
+                    JavaConstant o = (JavaConstant) handles.get((int) b);
+                    // What a call site goes to may be changed.
+                    if (f.getName().equals("target") && f.getDeclaringClass().getName().equals("Ljava/lang/invoke/CallSite;")) return -1;
+                    if (f.isStatic() || !(f.isStable() || (f.isFinal() && trusted((HotSpotResolvedObjectType) f.getDeclaringClass())))) return -1;
+                    JavaConstant c = reflection().readFieldValue(f, o);
+                    return c == null || (!f.isFinal() && c.isDefaultForKind()) ? -1 : handle(c);
+                }
+                // Of such a value (b 0) whether it is a number (1), null (2) or an object (3); (1) its bits.
+                case HELD_FACT: {
+                    JavaConstant c = (JavaConstant) handles.get((int) a);
+                    if (b == 1) return ((PrimitiveConstant) c).getRawValue();
+                    return c.getJavaKind() != JavaKind.Object ? 1 : c.isNull() ? 2 : 3;
+                }
+                // What a call by the method handle, or of the MemberName, b does: invokeBasic if a
+                // is 1. Or -1.
+                case TARGET: {
+                    MethodHandleAccessProvider access = reflection().getMethodHandleAccess();
+                    JavaConstant c = (JavaConstant) handles.get((int) b);
+                    ResolvedJavaMethod m = a == 1 ? access.resolveInvokeBasicTarget(c, true) : access.resolveLinkToTarget(c);
+                    return m == null ? -1 : handle(m);
+                }
+                // The class of the object a.
+                case TYPE_OF: return handle(runtime.getHostJVMCIBackend().getMetaAccess().lookupJavaType((JavaConstant) handles.get((int) a)));
+                // The class that the object a, a java.lang.Class, is, if it has objects, or -1.
+                case NAMED_TYPE: {
+                    ResolvedJavaType t = reflection().asJavaType((JavaConstant) handles.get((int) a));
+                    return t instanceof HotSpotResolvedObjectType ? handle(t) : -1;
+                }
+                // Whether type a is b or extends it.
+                case EXTENDS: return ((ResolvedJavaType) handles.get((int) b)).isAssignableFrom((ResolvedJavaType) handles.get((int) a)) ? 1 : 0;
                 case METHOD_FACT: switch ((int) b) {
                     case 0: return method(a).isConstructor() ? 1 : 0;
                     // The class it is of, as a reference.
@@ -314,6 +366,29 @@ public final class Glue extends JVMCIServiceLocator {
         }
 
         ConstantReflectionProvider reflection() { return runtime.getHostJVMCIBackend().getConstantReflection(); }
+
+        /** Whether the final fields of a class's objects are never written again, as C2 has it
+         *  (ciField, trust_final_non_static_fields). */
+        boolean trusted(HotSpotResolvedObjectType t) {
+            String n = t.getName();
+            Class<?> c = runtime.getMirror(t);
+            return n.startsWith("Ljava/lang/invoke/") || n.startsWith("Lsun/invoke/") || n.startsWith("Ljdk/internal/foreign/")
+                || n.startsWith("Ljdk/internal/vm/vector/") || c.isRecord() || c.isHidden();
+        }
+
+        /** Whether a class is there as long as the VM is. */
+        static boolean stays(Class<?> c) {
+            while (c.isArray()) c = c.getComponentType();
+            ClassLoader l = c.getClassLoader();
+            return !c.isHidden() && (l == null || l == ClassLoader.getPlatformClassLoader() || l == ClassLoader.getSystemClassLoader());
+        }
+
+        /** Whether m is compiled of a LambdaForm, by its annotation (the VM's _compiledLambdaForm). */
+        boolean form(HotSpotResolvedJavaMethod m) {
+            Object id = config.getConstants().get("vmIntrinsics::_compiledLambdaForm");
+            if (id == null) throw new IllegalStateException("the VM does not say how it tells the methods of LambdaForms");
+            return m.intrinsicId() == ((Number) id).intValue();
+        }
 
         /** The number of `o`, the same each time for the same. */
         long handle(Object o) {
@@ -382,6 +457,15 @@ public final class Glue extends JVMCIServiceLocator {
             for (int i = 0, n = (int) next(); i < n; i++) {
                 VMConstant c = (VMConstant) handles.get((int) next());
                 dataPatches.add(new DataPatch((int) next(), new ConstantReference(c)));
+            }
+            // A class named by its address alone may be unloaded, and another be put there: with
+            // its object in the data, the code goes when it does.
+            for (ResolvedJavaMethod x : inlined) named.add((HotSpotResolvedObjectType) x.getDeclaringClass());
+            for (HotSpotResolvedObjectType t : named) {
+                if (stays(runtime.getMirror(t))) continue;
+                int place = (data.length + 7) / 8 * 8;
+                data = java.util.Arrays.copyOf(data, place + 8);
+                dataPatches.add(new DataPatch(place, new ConstantReference((VMConstant) reflection().asJavaClass(t))));
             }
             for (int i = 0; i < sites; i++) {
                 int kind = (int) next(), pc = (int) next();

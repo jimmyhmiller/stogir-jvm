@@ -18,6 +18,7 @@
    (narrow u8)              ; Z, B, C or S, or 0
    (static bool)
    (constructor bool)
+   (form bool)              ; whether the JVM made it, of a LambdaForm
    (locked i64)             ; of a synchronized one: 1 for its receiver, 2 for its class; or 0
    (holder i64)             ; that class, by its handle
    (constants (ArrayList Constant))
@@ -44,6 +45,7 @@
                   :handle h
                   :code (bc/Bytecode :bytes (ask/bytes a ask/CODE h) :locals (ask/ask a ask/MAX-LOCALS h 0) :stack (ask/ask a ask/MAX-STACK h 0))
                   :arguments (.arguments s) :result (.result s) :narrow (.narrow s) :static static
+                  :form (= (ask/ask a ask/CALLEE-FACT h 6) 1)
                   :constructor (= (ask/ask a ask/METHOD-FACT h 0) 1)
                   :locked (if (= (ask/ask a ask/SYNCHRONIZED h 0) 0) 0 (if static 2 1)) :holder (ask/ask a ask/METHOD-FACT h 1)
                   :constants (ArrayList::new [Constant] heap) :handlers (ArrayList::new [Handler] heap))]

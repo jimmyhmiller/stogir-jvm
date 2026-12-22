@@ -44,6 +44,15 @@
 ;;; `referent`: it is what a Reference refers to, which a collector may be about to clear.
 (defstruct Field [(known bool) (handle i64) (offset i64) (kind i64) (volatile bool) (final bool) (referent bool) (owner i64) (constant i64) (value i64)])
 
+;;; The field `x` of the object `o`, by its handle, with its value if that stays.
+(defn field-of [(a (ptr ask/Asker)) (x Field) (o i64)] (-> Field)
+  (let [(mut y) x
+        h (if (< o 0) -1 (ask/ask a ask/HELD-FIELD (.handle x) o))]
+    (when (>= h 0)
+      (set! (.constant y) (ask/ask a ask/HELD-FACT h 0))
+      (set! (.value y) (if (= (.constant y) 1) (ask/ask a ask/HELD-FACT h 1) h)))
+    y))
+
 (defn field-at [(a (ptr ask/Asker)) (method i64) (entry i64) (op i64)] (-> Field)
   (let [h (ask/ask a ask/FIELD-AT method (+ (* entry 256) op))]
     (if (< h 0)

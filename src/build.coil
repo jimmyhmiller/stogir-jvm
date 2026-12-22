@@ -93,8 +93,12 @@
 (defstruct Lock [(owner u32) (place u32)])
 
 ;;; What is one for the whole compile, however many methods are inlined.
+;;; A value that is always the reference HotSpot knows by `handle`.
+(defstruct Fixed [(value u32) (handle i64)])
+
 (defstruct Whole
   [(objects (ArrayList i64))       ; the references in the words of the data section, by their handles
+   (fixed (ArrayList Fixed))       ; the values that are references known now
    (polls (ArrayList Poll))
    (frames (ArrayList Frame))
    (slots (ArrayList Slot))
@@ -106,10 +110,11 @@
 
 (defn whole [(inlining bool)] (-> Whole)
   (let [heap (malloc-allocator)]
-    (Whole :objects (ArrayList::new [i64] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
+    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
            :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :size 0 :reason "")))
 (defn free-whole! [(w (ptr Whole))] (-> void)
   (free! (field w objects))
+  (free! (field w fixed))
   (free! (field w polls))
   (free! (field w frames))
   (free! (field w slots)))
@@ -334,7 +339,15 @@
     (while (and (< k (len (.objects w))) (!= (get (.objects w) k) handle)) (set! k (+ k 1)))
     (when (= k (len (.objects w))) (push! (field w objects) handle))
     (while (<= (len (.data-names b)) k) (push! (.data-names b) (code/name! (.maker b) "a word of the data section" 0)))
-    (tracked! b (cir/load-mem! (.f b) cop/T-I64 (cir/sym! (.f b) (get (.data-names b) k) 0) 0 8 false))))
+    (let [v (tracked! b (cir/load-mem! (.f b) cop/T-I64 (cir/sym! (.f b) (get (.data-names b) k) 0) 0 8 false))]
+      (push! (field w fixed) (Fixed :value v :handle handle))
+      v)))
+
+;;; The handle of the reference `v` always is, or -1 if that is not known.
+(defn object-of [(b (ptr Build)) (v u32)] (-> i64)
+  (let [r (cir/resolve (.f b) v) (mut found) -1]
+    (for [x (.fixed (.whole b))] (when (= (.value x) r) (set! found (.handle x))))
+    found))
 
 ;;; ---- memory -------------------------------------------------------------------------------
 
@@ -362,7 +375,7 @@
   v)
 
 (defn not-null! [(b (ptr Build)) (at i64) (a u32)] (-> void)
-  (when (!= (cir/resolve (.f b) a) (.receiver b))
+  (when (and (!= (cir/resolve (.f b) a) (.receiver b)) (< (object-of b a) 0))
     (check! b at (icmp! b cir/P-NE a (long! b 0)) (.null-trap (.vm b)))))
 
 ;;; ---- calls HotSpot has control in ---------------------------------------------------------
@@ -458,6 +471,9 @@
         off (cir/new-block! f)]
     (cir/mark-cold! f off)
     (cir/condbr! f ok on off)
+    ; Nothing else goes to either, so what is read there is what it is here.
+    (cir/seal! f on)
+    (cir/seal! f off)
     (cir/set-block! f off)
     (trap! b at why)
     (cir/set-block! f on)))

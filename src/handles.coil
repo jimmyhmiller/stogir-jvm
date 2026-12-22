@@ -1,0 +1,49 @@
+;;; Calls by method handles: when the handle, or the MemberName that says which method is
+;;; meant, is known now, the call is of the method it goes to. HotSpot has each such method,
+;;; one compiled of a LambdaForm, pass what it was made for to the next by one of these.
+(module jvm.handles)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "jvm.ask" :as ask)
+(import "jvm.bytecode" :as bc)
+(import "jvm.link" :as link)
+(import "jvm.calls" :use [Site])
+(import "jvm.build" :use [Build object-of not-null!])
+
+;;; MethodHandle's own methods that call by one, as Glue numbers them: invokeBasic, which is
+;;; called on the handle, and those that take a MemberName last.
+(const BASIC 1)
+(const TO-VIRTUAL 4)
+(const TO-INTERFACE 5)
+
+;;; The method the call `s` goes to if that is known, or -1.
+(defn target [(b (ptr Build)) (s (ptr Site))] (-> i64)
+  (let [a (.asker b)
+        how (ask/ask a ask/CALLEE-FACT (.handle (.callee s)) 7)]
+    (if (= how 0)
+        -1
+        (let [by (object-of b (get (.values s) (if (= how BASIC) 0 (- (len (.values s)) 1))))
+              m (if (< by 0) -1 (ask/ask a ask/TARGET (if (= how BASIC) 1 0) by))]
+          (cond (< m 0) -1
+                (< how TO-VIRTUAL) m
+                ; One of whatever class the receiver is, unless there is but one.
+                (= (ask/ask a ask/CALLEE-FACT m 0) 1) m
+                (= how TO-INTERFACE) -1
+                :else (ask/ask a ask/ONLY m 0))))))
+
+;;; The call `s` as one of the method `m` it goes to: with the same arguments, but for the
+;;; MemberName. HotSpot finds what is called by the instruction, so where it is called after
+;;; all, it is `s` that is done.
+(defn straight [(b (ptr Build)) (s (ptr Site)) (m i64)] (-> Site)
+  (let [a (.asker b)
+        static (= (ask/ask a ask/CALLEE-FACT m 1) 1)
+        g (link/signature a m (not static))
+        n (len (.arguments g))
+        (mut values) (ArrayList::new [u32] (malloc-allocator))]
+    (when (or (!= (.result g) (.result s)) (> n (len (.values s)))) (panic "a method handle's call is not of the shape of the method it goes to"))
+    (for [i (range 0 n)]
+      (when (!= (get (.arguments g) i) (get (.kinds s) i)) (panic "a method handle's call passes another kind of value than the method takes"))
+      (push! (mut values) (get (.values s) i)))
+    (when (not static) (not-null! b (.at s) (get values 0)))
+    (Site :at (.at s) :op bc/INVOKESPECIAL :kinds (.arguments g) :result (.result s) :values values :instead s
+          :callee (link/Callee :known true :handle m :bound true :static static :appendix -1 :nothing (= (ask/ask a ask/CALLEE-FACT m 2) 1)))))
