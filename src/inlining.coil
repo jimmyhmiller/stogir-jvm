@@ -89,6 +89,10 @@
 (const SMALL 35)
 (const LARGE 325)
 (const LIMIT 20000)
+;;; How much where the call is run so many times each time its method is entered: a loop does
+;;; not go without because others are written before it.
+(const LOOP-LIMIT 60000)
+(const LOOPS 100)
 (const DEEPEST 15)
 ;;; How many bytes of code it has of its own that is too much to have again: it is called
 ;;; (InlineSmallCode); a quarter of that where it is not often called.
@@ -137,12 +141,13 @@
           ; What is about to throw is not where the time goes, unless that is what is compiled.
           (and (= (ask/ask a ask/CALLEE-FACT method 8) 1) (= (ask/ask a ask/CALLEE-FACT 0 8) 0)) false
           (<= size TRIVIAL) true
-          (or (> size LARGE) (> (+ (.size b) size) LIMIT)) false
+          (or (> size LARGE) (> (+ (.size b) size) LOOP-LIMIT)) false
           :else (let [all (executions b at)
                       count (if (> all 0) (/ (+ (* all share) 999) 1000) all)
                       entered (entries b)
                       made (ask/ask a ask/CALLEE-FACT method 10)]
                   (cond (= count 0) false
+                        (and (> (+ (.size b) size) LIMIT) (not (looped? b at))) false
                         ; The interpreter hardly ever ran the caller, or it would have counted this,
                         ; as it did what is compiled here (nothing if all is compiled at once).
                         (and (< count 0) (= (ask/ask a ask/CALLEE-FACT 0 9) 1)) false
@@ -151,6 +156,12 @@
                         (>= (* count OFTEN) entered) true
                         (<= size SMALL) (and (>= (* count SELDOM) entered) (<= (* 4 made) BIG))
                         :else false)))))
+
+;;; Whether the call at `at`, or one that this method is inlined for, is run LOOPS times each
+;;; time its method is entered.
+(defn looped? [(b (ptr Build)) (at i64)] (-> bool)
+  (or (>= (executions b at) (* LOOPS (max 1 (entries b))))
+      (and (inlined? b) (looped? (.caller b) (.call-at b)))))
 
 ;;; How often the call at `at` was run. What a LambdaForm was made for shares its method with
 ;;; the like of it: its call is as frequent as that of it.
