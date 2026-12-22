@@ -379,7 +379,10 @@
 
 ;;; The call `s` of a method that gives back the 0 or 1 it is given and counts it, in an
 ;;; array: those counts are what is known of it, for the branch that follows, and no longer
-;;; kept. What never came so far is left to the interpreter, which counts it.
+;;; kept. What never came so far, or next to never, is left to the interpreter, which counts
+;;; it: so of one that does come after all there are soon too many for that.
+(const NEXT-TO-NEVER 1000)      ; not once in so many times,
+(const HARDLY 8)                ; and not more often than that
 (defn odds! [(b (ptr Build)) (s (ptr calls/Site))] (-> bool)
   (let [a (.asker b)
         x (get (.values s) 0)
@@ -392,8 +395,8 @@
                          (free! (mut (.ways plan)))
                          on)
           (and (< left TOO-MANY) (= (+ no yes) 0)) (do (trap! b (.at s) (.never-trap (.vm b))) false)
-          (and (< left TOO-MANY) (or (= no 0) (= yes 0)))
-            (let [always (if (= no 0) 1 0)]
+          (and (<= (min no yes) HARDLY) (or (= (min no yes) 0) (>= (max no yes) (* NEXT-TO-NEVER (min no yes)))))
+            (let [always (if (< no yes) 1 0)]
               (check! b (.at s) (icmp! b cir/P-EQ x (int! b always)) (.never-trap (.vm b)))
               (calls/begun! b s)
               (give! b bc/INT (int! b always))

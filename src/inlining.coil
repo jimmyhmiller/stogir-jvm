@@ -88,7 +88,7 @@
 ;;; (MaxInlineSize, FreqInlineSize, DesiredMethodLimit); how many methods deep, and how often the same.
 (const SMALL 35)
 (const LARGE 325)
-(const LIMIT 8000)
+(const LIMIT 20000)
 (const DEEPEST 15)
 ;;; How many bytes of code it has of its own that is too much to have again: it is called
 ;;; (InlineSmallCode); a quarter of that where it is not often called.

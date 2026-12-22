@@ -224,8 +224,11 @@
   (let [b (.b m)
         f (.f b)
         w (.whole b)]
-    (for [end (.ends m)]
-      (cir/set-block! f end)
+    (for [way (range 0 (len (.ends m)))]
+      (cir/set-block! f (get (.ends m) way))
+      ; Of one that was made, the slot has the object now, not what stood for it.
+      (for [e (range 0 (len (.entries m)))]
+        (when (< (.is (get (.entries m) e)) 0) (cir/def-var! f (.var (get (.entries m) e)) (value-of m e way))))
       (cir/br! f block))
     (if all (enter! f block) (cir/set-block! f block))
     (for [x (.entries m)]
@@ -300,6 +303,9 @@
       (let [c (get (.carried b) i)]
         (when (and (= (.head c) bci) (< (.is c) 0))
           (let [u (has b c)] (when (>= u 0) (objects/make-now! b bci u 0 "round a loop"))))))
+    (for [i (range 0 n)]
+      (let [c (get (.carried b) i)]
+        (when (and (= (.head c) bci) (< (.is c) 0)) (cir/def-var! f (.var c) (now b bc/OBJECT (cir/use-var! f (.var c)))))))
     (for [i (range 0 n)] (push! (mut is) (let [c (get (.carried b) i)] (if (= (.head c) bci) (has b c) -1))))
     (for [i (range 0 n)]
       (let [c (get (.carried b) i)
