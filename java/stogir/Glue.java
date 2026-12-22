@@ -3,6 +3,7 @@ package stogir;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import jdk.vm.ci.meta.SpeculationLog;
 
 import jdk.vm.ci.code.BytecodeFrame;
 import jdk.vm.ci.code.CompilationRequest;
@@ -125,6 +126,8 @@ public final class Glue extends JVMCIServiceLocator {
         final HotSpotCompilationRequest request;
         final HotSpotVMConfigStore config;
         final List<Object> handles = new ArrayList<>();
+        /** What was guessed wrong of the method compiled, which the VM keeps, and what is guessed now. */
+        final SpeculationLog guesses;
         /** Which of those are arrays whose elements stay once they are not null, and how many arrays deep. */
         final java.util.Map<Long, Integer> stable = new java.util.HashMap<>();
         final java.util.HashMap<Object, Integer> numbers = new java.util.HashMap<>();
@@ -136,6 +139,17 @@ public final class Glue extends JVMCIServiceLocator {
             this.request = request;
             this.config = runtime.getConfigStore();
             handle(request.getMethod());
+            guesses = request.getMethod().getSpeculationLog();
+        }
+
+        /** Something taken to be so of an instruction of a method, inlined or not. */
+        record Guess(HotSpotResolvedJavaMethod method, int what) implements SpeculationLog.SpeculationReason {
+            public SpeculationLog.SpeculationReasonEncoding encode(java.util.function.Supplier<SpeculationLog.SpeculationReasonEncoding> made) {
+                SpeculationLog.SpeculationReasonEncoding e = made.get();
+                e.addMethod(method);
+                e.addInt(what);
+                return e;
+            }
         }
 
         HotSpotResolvedJavaMethod method(long h) { return (HotSpotResolvedJavaMethod) handles.get((int) h); }
@@ -151,7 +165,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50, GUESS = 51;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -437,6 +451,12 @@ public final class Glue extends JVMCIServiceLocator {
                     return n == null ? -1 : n;
                 }
                 // The int that is element b of the array a now.
+                // Guess b (which instruction, and by the low byte what of it) of method a, as a trap
+                // tells the VM of it; or 0 if this compiled method made it before and it was wrong.
+                case GUESS: {
+                    Guess g = new Guess(method(a), (int) b);
+                    return !guesses.maySpeculate(g) ? 0 : ((jdk.vm.ci.hotspot.HotSpotSpeculationLog.HotSpotSpeculation) guesses.speculate(g)).getEncoding().asLong();
+                }
                 // Element b of the array a, if that stays as it is now that it is not null: the
                 // JDK says so of what some of its fields have (@Stable). Or -1.
                 case STAYS: {
@@ -690,7 +710,7 @@ public final class Glue extends JVMCIServiceLocator {
                 dataPatches.toArray(new DataPatch[0]), false, frameSize,
                 rescue < 0 ? null : StackSlot.get(kindOf(JavaKind.Long), rescue, false), m, request.getEntryBCI(), request.getId(),
                 request.getJvmciEnv(), false);
-            jdk.vm.ci.code.InstalledCode there = runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
+            jdk.vm.ci.code.InstalledCode there = runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, guesses, true);
             // Not that of a loop: calls do not go there.
             if (request.getEntryBCI() < 0) sizes.put(m, running);
             if (dump != null) placed(dump, dumped(m, request.getEntryBCI()), there.getStart(), code.length);

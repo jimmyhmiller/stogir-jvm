@@ -108,7 +108,8 @@
 (defstruct Known [(id i64) (how i64) (op i64) (imm i64) (given String)])
 
 (defstruct Vm
-  [(polling-page i64) (pending i64)  ; where in the thread the polling page and a pending trap request are
+  [(wrong i64)                       ; and what a trap says was guessed wrong
+   (polling-page i64) (pending i64)  ; where in the thread the polling page and a pending trap request are
    (uncommon u64)                    ; the uncommon trap blob
    ; Why traps are, as HotSpot encodes that.
    (null-trap i64) (range-trap i64) (zero-trap i64) (cast-trap i64) (store-trap i64)
@@ -736,7 +737,9 @@
 
 ;;; Unless `ok`, back to the interpreter at `at`, the instruction there not done yet, for
 ;;; `why` (a trap request as HotSpot encodes them): it does what compiled code does not.
-(defn check! [(b (ptr Build)) (at i64) (ok u32) (why i64)] (-> void)
+(defn check! [(b (ptr Build)) (at i64) (ok u32) (why i64)] (-> void) (suppose! b at ok why 0))
+;;; The same where that it is so was `guess`ed.
+(defn suppose! [(b (ptr Build)) (at i64) (ok u32) (why i64) (guess i64)] (-> void)
   (let [f (.f b)
         on (cir/new-block! f)
         off (cir/new-block! f)]
@@ -745,14 +748,21 @@
     ; Nothing else goes to either, so what is read there is what it is here.
     (cir/seal! f on)
     (enter! f off)
-    (trap! b at why)
+    (wrong! b at why guess)
     (enter! f on)))
 
-(defn trap! [(b (ptr Build)) (at i64) (why i64)] (-> void)
+;;; A guess about the instruction at `at` of the method being written, of a kind (one of
+;;; DeoptimizationReason), for HotSpot to note if it is wrong: then it is 0 from there on, and
+;;; not to be made again.
+(defn guess [(b (ptr Build)) (at i64) (kind i64)] (-> i64)
+  (ask/ask (.asker b) ask/GUESS (.handle (.method b)) (+ (* at 256) kind)))
+
+(defn trap! [(b (ptr Build)) (at i64) (why i64)] (-> void) (wrong! b at why 0))
+(defn wrong! [(b (ptr Build)) (at i64) (why i64) (guess i64)] (-> void)
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
         (mut live) (live-at b at)
         vm (.vm b)]
-    (cpu/trap! (mut code) (p/cast u64 why) (.pending vm) (.uncommon vm))
+    (cpu/trap! (mut code) (p/cast u64 why) (.pending vm) (p/cast u64 guess) (.wrong vm) (.uncommon vm))
     (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING :lands UNSEEN)
            (slice live) (slice code) [] [])
     (cir/unreachable! (.f b))

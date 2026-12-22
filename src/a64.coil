@@ -140,8 +140,12 @@
   (load! (mut out) (: 8 u32) THREAD page)
   (load-w! (mut out) ZR (: 8 u32) 0))
 
-;;; Back to the interpreter for `why`, which goes in the thread.
-(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (uncommon u64)] (-> void)
+;;; Back to the interpreter for `why`, which goes in the thread; and so does what was guessed
+;;; wrong, if it was a guess and not 0.
+(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (guess u64) (wrong i64) (uncommon u64)] (-> void)
+  (when (!= guess 0)
+    (address! (mut out) (: 8 u32) guess)
+    (store! (mut out) (: 8 u32) THREAD wrong))
   (parts! (mut out) (: 8 u32) (& why (: 0xffffffff u64)) 2)
   (store-w! (mut out) (: 8 u32) THREAD pending)
   (address! (mut out) (: 8 u32) uncommon)

@@ -33,7 +33,7 @@
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
 (import "jvm.joins" :as joins)
-(import "jvm.build" :use [Joining joining meet! defers? edge! Edge Carried now enter! Build rare? STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock set-kind! UNSEEN INTERPRETS NOT-COMPILED OFTEN covers? lands-of kind-at fork! leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! bounded! forget! Fixed odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors! class-of unmade-of])
+(import "jvm.build" :use [guess suppose! wrong! Joining joining meet! defers? edge! Edge Carried now enter! Build rare? STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock set-kind! UNSEEN INTERPRETS NOT-COMPILED OFTEN covers? lands-of kind-at fork! leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! bounded! forget! Fixed odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors! class-of unmade-of])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -195,12 +195,13 @@
 
 ;;; The outer head of the loop at `bci`: from it, too, the interpreter can go on there.
 (defn write-head! [(b (ptr Build)) (r rounds/Rounds) (bci i64)] (-> void)
-  (if (or (= (.loop-trap (.vm b)) 0) (not (loops/innermost? (field b loops) (block-of b bci))))
-      (rounds/enter! (.f b) r)
-      (let [leave (rounds/enter-or-leave! (.f b) r)]
-        (cir/set-block! (.f b) leave)
-        (trap! b bci (.loop-trap (.vm b)))
-        (set! (field b leaves) (block-of b bci) leave))))
+  (let [guess (if (loops/innermost? (field b loops) (block-of b bci)) (guess b bci LOOP-LIMIT) 0)]
+    (if (= guess 0)
+        (rounds/enter! (.f b) r)
+        (let [leave (rounds/enter-or-leave! (.f b) r)]
+          (cir/set-block! (.f b) leave)
+          (wrong! b bci (.loop-trap (.vm b)) guess)
+          (set! (field b leaves) (block-of b bci) leave)))))
 
 ;;; What a method inlined at `at` with loops `height` deep makes of the loops that call is in:
 ;;; none is innermost any more, here or in what called this.
@@ -303,20 +304,20 @@
 ;;; Whether the way to `to` from `at`, which never went there but `others` times the other
 ;;; way, is left out. The way out of a loop is not: it comes in the end, and costs little.
 (const SEEN 40)
-(const TOO-MANY 100)
 (const RARE 100)                 ; less than once in so many times, and less than so many: a method handle
 (const FEW 30)                   ; called more often than that is there to be seen through, for Java too
 (const UNREACHED 5)              ; DeoptimizationReason.UnreachedCode
+(const LOOP-LIMIT 13)            ; and LoopLimitCheck
 (defn never? [(b (ptr Build)) (at i64) (to i64) (others i64)] (-> bool)
   (let [here (loops/within (field b loops) (block-of b at))
         there (loops/within (field b loops) (block-of b to))]
     (and (>= others SEEN)
          (and (or (= here there) (or (< here 0) (loops/head? (field b loops) (block-of b to))))
-              (< (ask/ask (.asker b) ask/LEFT (.handle (.method b)) UNREACHED) TOO-MANY)))))
+              (!= (guess b at UNREACHED) 0)))))
 
 ;;; On to `to`, as always so far: if not `ok`, the interpreter does the branch.
 (defn only! [(b (ptr Build)) (at i64) (n i64) (ok u32) (to i64)] (-> void)
-  (check! b at ok (.never-trap (.vm b)))
+  (suppose! b at ok (.never-trap (.vm b)) (guess b at UNREACHED))
   (for [_ (range 0 n)] (drop! b))
   (go! b at to))
 
@@ -472,15 +473,15 @@
         counts (object-of b (get (.values s) 1))
         no (if (< counts 0) 0 (ask/ask a ask/HELD-ELEMENT counts 0))
         yes (if (< counts 0) 0 (ask/ask a ask/HELD-ELEMENT counts 1))
-        left (ask/ask a ask/LEFT (.handle (.method b)) UNREACHED)]
+        guess (guess b (.at s) UNREACHED)]
     (cond (< counts 0) (let [(mut plan) (inlining/plan b s)
                              on (go-ways! b s (mut plan))]
                          (free! (mut (.ways plan)))
                          on)
-          (and (< left TOO-MANY) (= (+ no yes) 0)) (do (trap! b (.at s) (.never-trap (.vm b))) false)
+          (and (!= guess 0) (= (+ no yes) 0)) (do (wrong! b (.at s) (.never-trap (.vm b)) guess) false)
           (and (<= (min no yes) HARDLY) (or (= (min no yes) 0) (>= (max no yes) (* NEXT-TO-NEVER (min no yes)))))
             (let [always (if (< no yes) 1 0)]
-              (check! b (.at s) (icmp! b cir/P-EQ x (int! b always)) (.never-trap (.vm b)))
+              (suppose! b (.at s) (icmp! b cir/P-EQ x (int! b always)) (.never-trap (.vm b)) guess)
               (calls/begun! b s)
               (give! b bc/INT (int! b always))
               true)

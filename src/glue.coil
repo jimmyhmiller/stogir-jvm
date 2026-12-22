@@ -142,6 +142,7 @@
     (build/Vm :needed (ArrayList::new [u64] heap) :spares true
               :polling-page (.polling-page vm)
               :pending (ask/needed a ask/FIELD "JavaThread::_pending_deoptimization")
+              :wrong (ask/needed a ask/FIELD "JavaThread::_pending_failed_speculation")
               :uncommon (entry-point a "CompilerToVM::Data::SharedRuntime_deopt_blob_uncommon_trap")
               ; Reasons and actions as JVMCI numbers them: 0 leaves the code as it is, 2
               ; lets it not be entered again until it is made anew.
@@ -150,8 +151,7 @@
               :other-trap (ask/ask a ask/TRAP inlining/TYPE-CHECKED 2)
               :thrown-trap (ask/ask a ask/TRAP build/NOT-COMPILED 0) :unseen-trap (ask/ask a ask/TRAP build/NOT-COMPILED 2) :unresolved-trap (ask/ask a ask/TRAP 9 2)
               :never-trap (ask/ask a ask/TRAP compile/UNREACHED 2)
-              ; LoopLimitCheck; and once that came, no more.
-              :loop-trap (if (> (ask/ask a ask/LEFT 0 13) 0) 0 (ask/ask a ask/TRAP 13 2))
+              :loop-trap (ask/ask a ask/TRAP compile/LOOP-LIMIT 2)
               :length-offset (- (get bases 4) 4) :bases bases :scales scales
               :oop-shift (if compressed (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_oop_shift") -1)
               :oop-base (if compressed (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_oop_base") 0)

@@ -124,7 +124,10 @@
   (load! (mut out) R10 THREAD page)
   (bytes! (mut out) [(: 0x41 u8) 0x85 0x02]))                      ; test eax, [r10]
 
-(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (uncommon u64)] (-> void)
+(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (guess u64) (wrong i64) (uncommon u64)] (-> void)
+  (when (!= guess 0)
+    (address! (mut out) R10 guess)
+    (store! (mut out) R10 THREAD wrong))
   (rex! (mut out) 0 0 THREAD) (byte! (mut out) 0xC7) (at! (mut out) 0 THREAD pending) (low! (mut out) why 4)
   (address! (mut out) R10 uncommon)
   (call-r! (mut out) R10))
