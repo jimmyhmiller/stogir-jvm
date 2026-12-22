@@ -53,6 +53,27 @@ public class Rounds {
         return s + p[0];
     }
 
+    /** Loops of more rounds than there are between polls, that hold vectors as they are stopped. */
+    static long lengthy(int r, int n) {
+        long s = 0;
+        for (int k = 0; k < 6; k++) {
+            byte[] b = new byte[n];
+            int[] c = new int[n];
+            double[] d = new double[n];
+            for (int i = 0; i < n; i++) b[i] = (byte) (r | 1);
+            for (int i = 0; i < n; i++) c[i] = r + 7;
+            for (int i = 0; i < n; i++) d[i] = 1.5;
+            for (int i = 0; i < n; i++) c[i] = c[i] * 3 + r;
+            int t = 0, u = 0;
+            for (int i = 0; i < n; i++) t += c[i];
+            for (int i = 0; i < n; i++) u += b[i];
+            double e = 0;
+            for (int i = 0; i < n; i++) e += d[i];
+            s = s * 31 + t + u + (long) e;
+        }
+        return s;
+    }
+
     static int turns;
     static int forever(int n) {
         int c = 0;
@@ -82,6 +103,7 @@ public class Rounds {
             int[] a = numbers(100 + r % 70, 7919 * 104729), b = numbers(64, 13);
             // Most of the time nothing goes wrong; from halfway on now and then something does.
             boolean wrong = r > rounds / 2 && r % 11 == 0;
+            h = h * 31 + lengthy(r, 9000 + r % 50);
             try { h = h * 31 + sum(wrong ? null : a, wrong ? r % 2 : a.length); } catch (NullPointerException e) { thrown++; }
             try { h = h * 31 + sum(a, wrong ? a.length + 1 : 50); } catch (ArrayIndexOutOfBoundsException e) { thrown++; }
             try { number(a, wrong ? r % 3 - 1 : 0, wrong ? a.length + 3 : a.length); } catch (ArrayIndexOutOfBoundsException e) { thrown++; }

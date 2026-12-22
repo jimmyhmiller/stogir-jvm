@@ -586,7 +586,9 @@ public final class Glue extends JVMCIServiceLocator {
                 sizes[i] = (int) next();
             }
             DebugInfo info = new DebugInfo(frame);
-            info.setReferenceMap(new HotSpotReferenceMap(objects, new Location[refs], sizes, 8));
+            // Vectors may be held where a thread is stopped: told that registers are of 16 bytes,
+            // HotSpot saves the whole of them there, and not only the halves that are doubles.
+            info.setReferenceMap(new HotSpotReferenceMap(objects, new Location[refs], sizes, 16));
             return info;
         }
 
