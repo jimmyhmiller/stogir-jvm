@@ -23,7 +23,8 @@
 (import "native-backend.machine" :as machine)
 (import "native-backend.jit.code" :as code)
 (import "native-backend.jit.maps" :as maps)
-(import "jvm.a64" :as a64)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "jvm.a64" :as cpu) (import "jvm.x64" :as cpu))
 (import "jvm.jni" :as jni)
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
@@ -74,8 +75,8 @@
   (let [c (box! (malloc-allocator) Compiler (zeroed Compiler))
         m (code/maker)]
     (set! (.maker c) m)
-    ; HotSpot keeps the heap base in x27 and the thread in x28.
-    (code/reserve! m (| (<< 1 27) (<< 1 28)))
+    ; Where HotSpot keeps the heap base and the thread.
+    (code/reserve! m cpu/RESERVED)
     (set! (.unwind-tables (field m names)) true)
     ; Data is near the code: the glue makes each address of it one instruction.
     (set! (.direct-symbols (field m names)) true)
@@ -90,7 +91,7 @@
 (defstruct Vm
   [(polling-page i64) (disarmed i64) (barrier u64) (deopt u64) (deopt-thrown u64) (bang i64)
    (exception i64) (exception-pc i64) (unwind u64) (klass-offset i64) (klass-shift i64) (klass-base i64) (miss u64)
-   (unverified i64) (loop-entry i64) (static i64) (special i64) (virtual i64) (interface i64)
+   (unverified i64) (loop-entry i64) (static i64) (special i64) (known i64) (virtual i64) (interface i64)
    (verified i64) (frame-complete i64) (barrier-patch i64) (poll i64) (exceptions i64) (deopt-entry i64) (handles-entry i64)])
 
 (defn vm-of [(a (ptr ask/Asker)) (made stubs/Stubs)] (-> Vm)
@@ -115,6 +116,7 @@
         :loop-entry (ask/needed a ask/CONSTANT "CodeInstaller::OSR_ENTRY")
         :static (ask/needed a ask/CONSTANT "CodeInstaller::INVOKESTATIC")
         :special (ask/needed a ask/CONSTANT "CodeInstaller::INVOKESPECIAL")
+        :known (ask/needed a ask/CONSTANT "CodeInstaller::INLINE_INVOKE")
         :virtual (ask/needed a ask/CONSTANT "CodeInstaller::INVOKEVIRTUAL")
         :interface (ask/needed a ask/CONSTANT "CodeInstaller::INVOKEINTERFACE")
         :verified (ask/needed a ask/CONSTANT "CodeInstaller::VERIFIED_ENTRY")
@@ -136,7 +138,8 @@
     (for [k (range 0 9)]
       (push! (mut bases) (ask/ask a ask/ARRAY-BASE k 0))
       (push! (mut scales) (ask/ask a ask/ARRAY-SCALE k 0)))
-    (build/Vm :polling-page (.polling-page vm)
+    (build/Vm :needed (ArrayList::new [u64] heap) :spares true
+              :polling-page (.polling-page vm)
               :pending (ask/needed a ask/FIELD "JavaThread::_pending_deoptimization")
               :uncommon (entry-point a "CompilerToVM::Data::SharedRuntime_deopt_blob_uncommon_trap")
               ; Reasons and actions as JVMCI numbers them: 0 leaves the code as it is, 2
@@ -152,6 +155,7 @@
               :oop-shift (if compressed (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_oop_shift") -1)
               :oop-base (if compressed (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_oop_base") 0)
               :klass-offset (.klass-offset vm) :klass-shift (.klass-shift vm) :klass-base (.klass-base vm)
+              :compiled-entry (ask/needed a ask/FIELD "Method::_from_compiled_entry")
               :header (| (ask/needed a ask/CONSTANT "markWord::unlocked_value") (ask/needed a ask/CONSTANT "markWord::no_hash_in_place"))
               :check-offset (ask/needed a ask/FIELD "Klass::_super_check_offset")
               :super-cache (ask/needed a ask/FIELD "Klass::_secondary_super_cache")
@@ -207,22 +211,15 @@
 
 ;;; The nmethod entry barrier, as HotSpot has it where nothing is patched while threads
 ;;; run: when the guard in the code is not the thread's, its stub decides whether the
-;;; code may be entered. HotSpot finds the guard by the load of it, which it is told
-;;; is in the data section.
+;;; code may be entered.
 (defn barrier! [(b (ptr build/Build)) (vm Vm) (here u32)] (-> void)
   (let [f (.f b)
         heap (malloc-allocator)
         (mut code) (ArrayList::new [u8] heap)
         (mut args) (ArrayList::new [u32] heap)
         (mut regs) (ArrayList::new [u32] heap)]
-    (a64/word! (mut code) (a64/load-literal-w (: 8 u32)))                         ; the guard
-    (a64/load-w! (mut code) (: 9 u32) a64/THREAD (.disarmed vm))
-    (a64/compare-w! (mut code) (: 8 u32) (: 9 u32))
-    (a64/skip-if-equal! (mut code) 5)
-    (a64/address! (mut code) (: 8 u32) (.barrier vm))
-    (a64/blr! (mut code) (: 8 u32))
-    (let [call (cir/shimcall! f (cir/none) (mut args) (mut regs) (: 255 u32)
-                              (| (<< (: 1 u64) 8) (| (<< (: 1 u64) 9) (<< (: 1 u64) 30))) (slice code) cop/T-VOID)]
+    (cpu/barrier! (mut code) (.disarmed vm) (.barrier vm))
+    (let [call (cir/shimcall! f (cir/none) (mut args) (mut regs) (: 255 u32) cpu/BARRIER-WRITES (slice code) cop/T-VOID)]
       (cir/shim-fix! f call 0 (cast u32 asm/R-HERE) here))
     (free! (mut code))
     (free! (mut args))
@@ -249,18 +246,16 @@
         virtual (and (not loop) (not (.static (.method b))))]
     (when (>= frame (.bang vm)) (panic "a frame of {} bytes is more than the stack bang covers" frame))
     ; The front. Callers that went by a class come in here, to see that it is this one.
-    (site! (mut sites) (mut count) MARK 0 (.unverified vm))
-    (when loop (site! (mut sites) (mut count) MARK 0 (.loop-entry vm)))
-    (when virtual (verify! (mut code) vm))
+    (when virtual (site! (mut sites) (mut count) MARK 0 (.unverified vm)))
+    (if virtual
+        (cpu/verify! (mut code) (.klass-offset vm) (.klass-shift vm) (.klass-base vm) (.miss vm))
+        (cpu/before-front! (mut code)))
     ; The verified entry, which HotSpot overwrites with a jump; the stack bang.
     (let [entry (len code)]
-      (when (> entry 0) (site! (mut sites) (mut count) MARK entry (.verified vm)))
-      (when (= entry 0) (site! (mut sites) (mut count) MARK 0 (.verified vm))))
-    (a64/nop! (mut code))
-    (a64/parts! (mut code) (: 9 u32) (cast u64 (.bang vm)) 2)
-    (a64/word! (mut code) (: 0xCB2963E9 u32))                                     ; sub x9, sp, x9
-    (a64/store! (mut code) a64/ZR (: 9 u32) 0)
-    (a64/align! (mut code) 32)
+      (when (not virtual) (site! (mut sites) (mut count) MARK entry (.unverified vm)))
+      (when loop (site! (mut sites) (mut count) MARK entry (.loop-entry vm)))
+      (site! (mut sites) (mut count) MARK entry (.verified vm)))
+    (cpu/front! (mut code) (.bang vm))
     (let [body (len code)
           (mut data-sites) (ArrayList::new [i64] heap)]
       (for [x (.code out)] (push! (mut code) x))
@@ -268,38 +263,34 @@
         (let [at (+ body (get (.reloc-at out) i)) kind (get (.reloc-kind out) i) named (get (.reloc-symbol out) i)]
           (cond (= named (cast i64 (.here c))) (set! barrier at)
                 (= named (cast i64 (.leave c))) (push! (mut leaves) at)
-                (= kind asm/R-BRANCH26) (do)                       ; below, once the code ends
-                :else (near! (mut code) (mut data-sites) at kind (data-word b c named)))))
+                (= kind cpu/BY-NAME) (do)                       ; below, once the code ends
+                :else (let [to (cpu/near! (mut code) at kind)]
+                        (when (>= to 0) (push! (mut data-sites) to) (push! (mut data-sites) (data-word b c named)))))))
       (when (< barrier 0) (panic "the entry barrier is not in the code"))
+      (set! barrier (cpu/place-barrier! (mut code) barrier))
       (site! (mut sites) (mut count) MARK barrier (.frame-complete vm))
       (site! (mut sites) (mut count) MARK barrier (.barrier-patch vm))
-      (site! (mut sites) (mut count) DATA barrier 0)
+      (when cpu/BARRIER-LOADS (site! (mut sites) (mut count) DATA barrier 0))
       (for [i (range 0 (/ (len data-sites) 2))]
         (site! (mut sites) (mut count) DATA (get data-sites (* 2 i)) (get data-sites (+ (* 2 i) 1))))
       (free! (mut data-sites))
-      (let [rescue (calls! b vm table body (mut sites) (mut count))]
+      (let [rescue (calls! b vm table body (mut code) (mut sites) (mut count))]
         ; The back: where HotSpot sends an exception that comes out of a call, and one the
         ; method throws itself: out of here, or if something here may catch it, to the
         ; interpreter; and where a frame it has taken the code away from goes back to.
-        (a64/align! (mut code) 8)
+        (cpu/align! (mut code) 8)
         (when (.catches (.whole b))
           (site! (mut sites) (mut count) MARK (len code) (.exceptions vm))
-          (a64/store! (mut code) (: 3 u32) a64/THREAD (.exception-pc vm))
-          (a64/store! (mut code) (: 0 u32) a64/THREAD (.exception vm))
-          (a64/go! (mut code) (.deopt-thrown vm)))
+          (cpu/thrown! (mut code) (.exception-pc vm) (.exception vm) (.deopt-thrown vm)))
         (when (or (> (len leaves) 0) (not (.catches (.whole b))))
           (when (not (.catches (.whole b))) (site! (mut sites) (mut count) MARK (len code) (.exceptions vm)))
-          (for [at leaves] (a64/aim! (mut code) at (len code)))
-          (a64/drop! (mut code) (- frame 16))
-          (a64/leave! (mut code))
-          (a64/go! (mut code) (.unwind vm)))
+          (for [at leaves] (cpu/aim-jump! (mut code) at (len code)))
+          (cpu/leave-method! (mut code) frame (.unwind vm)))
         (site! (mut sites) (mut count) MARK (len code) (.deopt-entry vm))
-        (a64/word! (mut code) (a64/near-address a64/LR))
-        (a64/go! (mut code) (.deopt vm))
+        (cpu/taken-away! (mut code) (.deopt vm))
         ; HotSpot wants another for the calls of method handles.
         (site! (mut sites) (mut count) MARK (len code) (.handles-entry vm))
-        (a64/word! (mut code) (a64/near-address a64/LR))
-        (a64/go! (mut code) (.deopt vm))
+        (cpu/taken-away! (mut code) (.deopt vm))
         (veneers! (mut code) out body c)
         (let [(mut words) (ArrayList::new [u64] heap)
               n (len (.objects (.whole b)))]
@@ -323,28 +314,13 @@
 ;;; How far the stack pointer moves. The record of the caller's frame register and return
 ;;; address is at the very top of the frame, as HotSpot walks frames.
 (defn frame-of [(out (ptr machine/Compiled))] (-> i64)
-  (let [(mut frame) 0 (mut record) 0]
+  (let [frame (+ (.frame out) 16) (mut record) 0]
     (for [i (range 0 (/ (len (.unwind out)) 3))]
       (let [r (get (.unwind out) (+ (* i 3) 1)) d (get (.unwind out) (+ (* i 3) 2))]
-        (when (and (= r 31) (> d frame)) (set! frame d))
-        (when (or (and (= r 29) (= d -16)) (and (= r 30) (= d -8))) (set! record (+ record 1)))))
-    (when (or (!= record 2) (!= frame (+ (.frame out) 16)))
+        (when (cpu/record-row? r d) (set! record (+ record 1)))))
+    (when (!= record cpu/RECORD-ROWS)
       (panic "the frame Stogir made is not as HotSpot walks one: {} bytes, the frame register {} above the bottom" frame (.frame out)))
     frame))
-
-;;; Is the receiver, x1, of the class in x9? If not, HotSpot sees to the call.
-(defn verify! [(code (mut (ArrayList u8))) (vm Vm)] (-> void)
-  (if (< (.klass-shift vm) 0)
-      (a64/load! (mut code) (: 8 u32) (: 1 u32) (.klass-offset vm))
-      (do (a64/load-w! (mut code) (: 8 u32) (: 1 u32) (.klass-offset vm))
-          (when (!= (.klass-shift vm) 0) (a64/shift-left! (mut code) (: 8 u32) (: 8 u32) (.klass-shift vm)))
-          (when (!= (.klass-base vm) 0)
-            (a64/address! (mut code) (: 10 u32) (p/cast u64 (.klass-base vm)))
-            (a64/add! (mut code) (: 8 u32) (: 8 u32) (: 10 u32)))))
-  (a64/compare! (mut code) (: 8 u32) (: 9 u32))
-  (a64/skip-if-equal! (mut code) 5)
-  (a64/go! (mut code) (.miss vm))
-  (a64/align! (mut code) 32))
 
 ;;; Where in the data section what symbol `named` stands for is.
 (defn data-word [(b (ptr build/Build)) (c (ptr Compiler)) (named i64)] (-> i64)
@@ -353,20 +329,6 @@
     (when (< found 0) (panic "compiled Java code names symbol {}, which is nothing of its own" named))
     (+ 8 (* 8 found))))
 
-;;; Stogir makes an address in two steps, its page and where in that; the data is as near
-;;; as one instruction reaches, by how far it is, which HotSpot fills in and keeps so.
-(defn near! [(code (mut (ArrayList u8))) (sites (mut (ArrayList i64))) (at i64) (kind i64) (data i64)] (-> void)
-  (let [w (a64/word-at code at)
-        r (& w (: 31 u32))]
-    (cond (= kind asm/R-PAGE21) (a64/set-word! (mut code) at (: 0xD503201F u32))
-          (= kind asm/R-PAGEOFF12)
-            (do (cond (= (& w (: 0xFFC00000 u32)) (: 0x91000000 u32)) (a64/set-word! (mut code) at (a64/near-address r))
-                      (= (& w (: 0xFFC00000 u32)) (: 0xF9400000 u32)) (a64/set-word! (mut code) at (a64/load-literal r))
-                      :else (panic "a word of the data section is used by instruction {:x}, which is none that is known" w))
-                (push! (mut sites) at)
-                (push! (mut sites) data))
-          :else (panic "a word of the data section is found by a relocation of kind {}" kind))))
-
 ;;; What the code calls by name is further than a call reaches: each goes to the end of the
 ;;; code, and from there on.
 (defn veneers! [(code (mut (ArrayList u8))) (out (ptr machine/Compiled)) (body i64) (c (ptr Compiler))] (-> void)
@@ -374,14 +336,14 @@
     (for [i (range 0 n)]
       (let [named (get (.reloc-symbol out) i)
             (mut first) true]
-        (when (= (get (.reloc-kind out) i) asm/R-BRANCH26)
-          (for [k (range 0 i)] (when (and (= (get (.reloc-kind out) k) asm/R-BRANCH26) (= (get (.reloc-symbol out) k) named)) (set! first false)))
+        (when (= (get (.reloc-kind out) i) cpu/BY-NAME)
+          (for [k (range 0 i)] (when (and (= (get (.reloc-kind out) k) cpu/BY-NAME) (= (get (.reloc-symbol out) k) named)) (set! first false)))
           (when first
             (let [to (len code)]
-              (a64/go! (mut code) (named-address c named))
+              (cpu/go! (mut code) (named-address c named))
               (for [k (range i n)]
-                (when (and (= (get (.reloc-kind out) k) asm/R-BRANCH26) (= (get (.reloc-symbol out) k) named))
-                  (a64/aim! (mut code) (+ body (get (.reloc-at out) k)) to))))))))))
+                (when (and (= (get (.reloc-kind out) k) cpu/BY-NAME) (= (get (.reloc-symbol out) k) named))
+                  (cpu/aim! (mut code) (+ body (get (.reloc-at out) k)) to))))))))))
 
 (extern memcpy :cc (cc/NativeCc::C) [(ptr u8) (ptr u8) i64] (-> (ptr u8)))
 (extern memmove :cc (cc/NativeCc::C) [(ptr u8) (ptr u8) i64] (-> (ptr u8)))
@@ -400,26 +362,33 @@
 
 ;;; Each call HotSpot has control in, with what it finds in the frame then. Where the
 ;;; frame object for the pc is, -1 if there is no such call.
-(defn calls! [(b (ptr build/Build)) (vm Vm) (table (ptr maps/Table)) (body i64) (sites (mut (ArrayList u64))) (count (mut i64))] (-> i64)
+(defn calls! [(b (ptr build/Build)) (vm Vm) (table (ptr maps/Table)) (body i64) (code (mut (ArrayList u8))) (sites (mut (ArrayList u64))) (count (mut i64))] (-> i64)
   (let [(mut rescue) -1]
     (for [s (.sites table)]
       (let [poll (get (.polls (.whole b)) (cast i64 (.site s)))
             end (+ body (.at s))
             java (= (.kind poll) build/JAVA)
             by-class (or (= (.how poll) build/VIRTUAL) (= (.how poll) build/INTERFACE))
-            at (cond java (- end (+ calls/AFTER 4)) (= (.kind poll) build/POLL) (- end 4) :else end)
+            placed (if java (cpu/place-call! (mut code) end by-class (= (.how poll) build/KNOWN)) (cpu/Placed :call end :cache end))
+            at (if (= (.kind poll) build/POLL) (- end cpu/POLL-FAULTS) (.call placed))
             (mut shown) 0]
         (when (= (.kind poll) build/POLL) (site! (mut sites) (mut count) MARK at (.poll vm)))
         (when java
-          (site! (mut sites) (mut count) MARK (if by-class (- at calls/CACHE) at)
-                 (cond (= (.how poll) build/STATIC) (.static vm) (= (.how poll) build/SPECIAL) (.special vm)
+          (site! (mut sites) (mut count) MARK (if by-class (.cache placed) at)
+                 (cond (= (.how poll) build/STATIC) (.static vm) (= (.how poll) build/SPECIAL) (.special vm) (= (.how poll) build/KNOWN) (.known vm)
                        (= (.how poll) build/VIRTUAL) (.virtual vm) :else (.interface vm))))
         (push! (mut sites) (cast u64 (if java CALL SAFEPOINT)))
         (push! (mut sites) (cast u64 at))
         (set! count (+ count 1))
         (when java
           (push! (mut sites) (cast u64 (.callee poll)))
-          (push! (mut sites) (if by-class 0 1)))
+          (push! (mut sites) (if (or by-class (= (.how poll) build/KNOWN)) 0 1)))
+        ; The objects that are to be made if it comes to that, by their types.
+        (push! (mut sites) (cast u64 (.tells poll)))
+        (for [i (range (.told poll) (+ (.told poll) (.tells poll)))]
+          (let [u (get (.unmade (.whole b)) (.unmade (get (.told (.whole b)) i)))]
+            (push! (mut sites) (cast u64 (.type u)))
+            (push! (mut sites) (cast u64 (.count u)))))
         (push! (mut sites) (cast u64 (.frames poll)))
         (for [n (range (.first poll) (+ (.first poll) (.frames poll)))]
           (let [frame (get (.frames (.whole b)) n)]
@@ -429,13 +398,7 @@
             (push! (mut sites) (cast u64 (.locals frame)))
             (push! (mut sites) (cast u64 (.stack frame)))
             (for [i (range 0 (+ (.locals frame) (.stack frame)))]
-              (let [slot (get (.slots (.whole b)) (+ (.first frame) i))
-                    k (cast i64 (.kind slot))]
-                (push! (mut sites) (cast u64 (if (= k bc/HALF) bc/ILLEGAL k)))
-                (if (.shown slot)
-                    (do (place! (mut sites) table (get (.places table) (+ (cast i64 (.place s)) shown)))
-                        (set! shown (+ shown 1)))
-                    (do (push! (mut sites) 0) (push! (mut sites) 0)))))
+              (slot! b poll (+ (.first frame) i) table (cast i64 (.place s)) (mut shown) (mut sites)))
             ; The locks held: the object of each, and where its header is.
             (push! (mut sites) (cast u64 (.held frame)))
             (for [_ (range 0 (.held frame))]
@@ -445,12 +408,17 @@
                 (when (not (.framed place)) (panic "where a lock keeps the header of its object is not in the frame"))
                 (push! (mut sites) (p/cast u64 (+ (.frame table) (.value place))))
                 (set! shown (+ shown 2))))))
+        ; What is in those objects.
+        (for [i (range (.told poll) (+ (.told poll) (.tells poll)))]
+          (let [t (get (.told (.whole b)) i)]
+            (for [k (range 0 (.count (get (.unmade (.whole b)) (.unmade t))))]
+              (slot! b poll (+ (.first t) k) table (cast i64 (.place s)) (mut shown) (mut sites)))))
         ; The references, wherever the maps have them.
         (push! (mut sites) (cast u64 (.roots s)))
         (for [r (range (cast i64 (.root s)) (+ (cast i64 (.root s)) (cast i64 (.roots s))))]
           (let [root (get (.roots table) r)]
             (if (.register root)
-                (do (push! (mut sites) 2) (push! (mut sites) (cast u64 (jvmci-register (cast i64 (.offset root))))))
+                (do (push! (mut sites) 2) (push! (mut sites) (cast u64 (cpu/jvmci-register (cast i64 (.offset root))))))
                 (do (push! (mut sites) 3) (push! (mut sites) (p/cast u64 (+ (.frame table) (cast i64 (.offset root)))))))
             (push! (mut sites) 8)))
         ; The last shown is the frame object for the pc.
@@ -461,18 +429,27 @@
           (set! rescue offset))))
     rescue))
 
+;;; The `i`th of all slots: its kind, and where it is, the next of those `shown` if it was.
+(defn slot! [(b (ptr build/Build)) (poll build/Poll) (i i64) (table (ptr maps/Table)) (from i64) (shown (mut i64)) (sites (mut (ArrayList u64)))] (-> void)
+  (let [w (.whole b)
+        slot (get (.slots w) i)
+        k (cast i64 (.kind slot))]
+    (push! (mut sites) (cast u64 (if (= k bc/HALF) bc/ILLEGAL k)))
+    (cond (.shown slot)
+            (do (place! (mut sites) table (get (.places table) (+ from shown)))
+                (set! shown (+ shown 1)))
+          (>= (.unmade slot) 0)
+            (let [(mut n) 0]
+              (while (!= (.unmade (get (.told w) (+ (.told poll) n))) (.unmade slot)) (set! n (+ n 1)))
+              (push! (mut sites) 4)
+              (push! (mut sites) (cast u64 n)))
+          :else (do (push! (mut sites) 0) (push! (mut sites) 0)))))
+
 ;;; Where a value is, as the glue reads it (Request.value).
 (defn place! [(sites (mut (ArrayList u64))) (table (ptr maps/Table)) (at maps/Place)] (-> void)
   (cond (.framed at) (do (push! (mut sites) 3) (push! (mut sites) (p/cast u64 (+ (.frame table) (.value at)))))
-        (.register at) (do (push! (mut sites) 2) (push! (mut sites) (cast u64 (jvmci-register (.value at)))))
+        (.register at) (do (push! (mut sites) 2) (push! (mut sites) (cast u64 (cpu/jvmci-register (.value at)))))
         :else (do (push! (mut sites) 1) (push! (mut sites) (p/cast u64 (.value at))))))
-
-;;; A register as JVMCI numbers them on AArch64 (AArch64.java): x0..x30, then zr and sp,
-;;; then v0..v31. Stogir has x0..x30 and v0..v31 from 32.
-(defn jvmci-register [(r i64)] (-> i64)
-  (cond (< r 31) r
-        (and (>= r 32) (< r 64)) (+ r 2)
-        :else (panic "a value is in register {}, which HotSpot does not save at a poll" r)))
 
 (defn site! [(sites (mut (ArrayList u64))) (count (mut i64)) (kind i64) (at i64) (x i64)] (-> void)
   (push! (mut sites) (cast u64 kind))
@@ -500,6 +477,16 @@
       (do))))
 (extern write :cc (cc/NativeCc::C) [i32 (ptr u8) i64] (-> i64))
 
+;;; Every block something goes to ends in something. If not, this is where to look: `who` made
+;;; `f` as it is written out.
+(defn whole! [(f (ptr cir/Func)) (a (ptr ask/Asker)) (who String)] (-> void)
+  (for [e (.edges f)]
+    (when (and (!= (.from e) (cir/none)) (= (.term (cir/blk f (.to e))) (cir/none)))
+      (let [text (cir-write/native f false (malloc-allocator))
+            (mut name) (ask/bytes a ask/NAME 0)]
+        (write 2 (jni/c-string text) (len text))
+        (panic "{}: b{}, which b{} goes to, does not end after {}" (cast String (slice name)) (.to e) (.from e) who)))))
+
 (defn compile-in [(c (ptr Compiler)) (a (ptr ask/Asker))] (-> u64)
   (let [why (unready a)]
     (if (> (len why) 0)
@@ -515,10 +502,30 @@
               (when (and (= words (: 0 u64)) (> (ask/ask a ask/INLINED 0 1) 0)) (set! words (attempt! c a vm (mut what) bci false)))
               (free! (mut (.bases what)))
               (free! (mut (.scales what)))
+              (free! (mut (.needed what)))
               words)))))
+
+;;; How often a method is built before every object in it is made.
+(const BUILDS 5)
 
 ;;; The method compiled, with others inlined or without; 0 if it is declined.
 (defn attempt! [(c (ptr Compiler)) (a (ptr ask/Asker)) (vm Vm) (what (ptr build/Vm)) (bci i64) (inlining bool)] (-> u64)
+  (set! (.spares what) true)
+  (clear! (field what needed))
+  (let [(mut builds) 1
+        (mut words) (: 0 u64)
+        (mut known) 0]
+    (set! words (once! c a vm what bci inlining))
+    ; Something else saw an object that was not made: now it is.
+    (while (> (len (.needed what)) known)
+      (set! known (len (.needed what)))
+      (set! builds (+ builds 1))
+      (when (= builds BUILDS) (set! (.spares what) false))
+      (set! words (once! c a vm what bci inlining)))
+    words))
+
+;;; That, unless an object has to be made that was not: then that is in `needed`, and this is 0.
+(defn once! [(c (ptr Compiler)) (a (ptr ask/Asker)) (vm Vm) (what (ptr build/Vm)) (bci i64) (inlining bool)] (-> u64)
   (let [(mut m) (method/method-of a 0)
         (mut func) (cir/Func::new)
         f (p/cast (ptr cir/Func) (mut func))
@@ -567,14 +574,30 @@
                       made))))))))
 
 (defn finish! [(c (ptr Compiler)) (a (ptr ask/Asker)) (b (ptr build/Build)) (vm Vm) (loop bool)] (-> u64)
+  (let [f (.f b)]
+    (show! f)
+    (whole! f a "the build")
+    (cir/forward-copies! f)
+    (cir/finish! f)
+    (if (seen! b) (: 0 u64) (finish-code! c a b vm loop))))
+
+;;; Whether an object that was not made is used by something after all. Those that are, are needed.
+(defn seen! [(b (ptr build/Build))] (-> bool)
+  (let [(mut any) false]
+    (for [u (.unmade (.whole b))]
+      (when (not (cir/dead? (.f b) (.value u)))
+        (push! (field (.vm b) needed) (.site u))
+        (set! any true)))
+    any))
+
+(defn finish-code! [(c (ptr Compiler)) (a (ptr ask/Asker)) (b (ptr build/Build)) (vm Vm) (loop bool)] (-> u64)
   (let [f (.f b)
         maps (.maps b)]
-    (show! f)
-    (cir/finish! f)
     (cir-rounds/lower! (.tests b))
     ; Two references that meet are one that has to be found as well.
     (cir-maps/params! maps)
     (show! f)
+    (whole! f a "its loops")
     (let [out (code/compile! (.maker c) f 2)
           (mut table) (code/table! (.maker c) f out)
           (mut words) (result b vm out (mut table) c loop)

@@ -1,8 +1,12 @@
-;;; The few AArch64 instructions the client writes itself: what HotSpot patches, jumps to
-;;; or finds by its shape, and the stubs between compiled code and the VM. Each adds one
-;;; instruction (`address!` four) to the bytes given.
+;;; The code the client writes itself, on AArch64: what HotSpot patches, jumps to or finds by
+;;; its shape, and the stubs between compiled code and the VM. x64.coil offers the same by
+;;; the same names, from "what every machine offers" on; the rest is made of single
+;;; instructions, each of which adds one (`address!` four) to the bytes given.
 (module jvm.a64)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "native.asm" :as asm)
 
 (const SP (: 31 u32))
 (const ZR (: 31 u32))
@@ -96,3 +100,202 @@
 (defn go! [(out (mut (ArrayList u8))) (to u64)] (-> void)
   (address! (mut out) (: 8 u32) to)
   (br! (mut out) (: 8 u32)))
+
+;;; ---- what every machine offers -----------------------------------------------------------
+
+;;; Registers as Stogir numbers them. Those HotSpot keeps its own things in for good; where
+;;; Java and C give back an int; and where Java's floating ones begin.
+(const RESERVED (| (<< 1 27) (<< 1 28)))
+(const RESULT (: 0 u32))
+(const FLOATS (: 32 u32))
+;;; Of Java's integer arguments so many are in registers: the last in C's first, and so each
+;;; other in the one after its own.
+(const INTS 8)
+(defn argument [(i i64)] (-> u32) (cast u32 (% (+ i 1) 8)))
+(const LAST (: 0 u32))
+;;; The arguments of a function of the VM's after the thread.
+(defn vm-argument [(i i64)] (-> u32) (cast u32 (+ i 1)))
+
+;;; What a function of C's may write: x0 to x18, the link register, and the floating ones.
+(defn all-written [] (-> u64) (| (: 0x7FFFF u64) (| (<< (: 1 u64) 30) (: 0xFFFFFFFF00000000 u64))))
+;;; What a Java method may: all but what HotSpot keeps.
+(defn all-lost [] (-> u64) (| (: 0x47FFFFFF u64) (: 0xFFFFFFFF00000000 u64)))
+
+;;; A register as JVMCI numbers them (AArch64.java): x0..x30, then zr and sp, then v0..v31.
+(defn jvmci-register [(r i64)] (-> i64)
+  (cond (< r 31) r
+        (and (>= r 32) (< r 64)) (+ r 2)
+        :else (panic "a value is in register {}, which HotSpot does not save at a poll" r)))
+
+;;; Whether a row of the unwind table says that the caller's frame register, or where it goes
+;;; on, is where HotSpot looks: at the very top of the frame. So many have to.
+(defn record-row? [(r i64) (d i64)] (-> bool) (or (and (= r 29) (= d -16)) (and (= r 30) (= d -8))))
+(const RECORD-ROWS 2)
+
+;;; A poll, whose last so many bytes are what faults. HotSpot does not say where it has the two
+;;; registers it works with itself, x8 and x9: a reference there it would not find.
+(const POLL-FAULTS 4)
+(const POLL-WRITES (: 0x300 u64))
+(defn poll! [(out (mut (ArrayList u8))) (page i64)] (-> void)
+  (load! (mut out) (: 8 u32) THREAD page)
+  (load-w! (mut out) ZR (: 8 u32) 0))
+
+;;; Back to the interpreter for `why`, which goes in the thread.
+(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (uncommon u64)] (-> void)
+  (parts! (mut out) (: 8 u32) (& why (: 0xffffffff u64)) 2)
+  (store-w! (mut out) (: 8 u32) THREAD pending)
+  (address! (mut out) (: 8 u32) uncommon)
+  (blr! (mut out) (: 8 u32)))
+
+;;; A call of `entry` by the stub made by `vm-call!`.
+(defn call-vm! [(out (mut (ArrayList u8))) (stub u64) (entry u64)] (-> void)
+  (address! (mut out) (: 8 u32) stub)
+  (address! (mut out) (: 9 u32) entry)
+  (blr! (mut out) (: 8 u32)))
+
+;;; A call of a Java method that HotSpot fills in; before it, if it is by class, which class
+;;; the callee is to see: `klass`, none yet. After it what HotSpot looks for: a nop, with room
+;;; in it for where the call's map is.
+(defn java-call! [(out (mut (ArrayList u8))) (by-class bool) (klass u64)] (-> void)
+  (when by-class (parts! (mut out) (: 9 u32) klass 3))
+  (bl! (mut out))
+  (after-call! (mut out)))
+;;; One of the method at `method`, to where that says its code is, `entry` into it.
+(defn known-call! [(out (mut (ArrayList u8))) (method u64) (entry i64)] (-> void)
+  (address! (mut out) (: 12 u32) method)
+  (load! (mut out) (: 8 u32) (: 12 u32) entry)
+  (blr! (mut out) (: 8 u32))
+  (after-call! (mut out)))
+(defn after-call! [(out (mut (ArrayList u8)))] (-> void)
+  (nop! (mut out))
+  (word! (mut out) (: 0xF280001F u32))                              ; movk xzr, #0, for HotSpot to write in
+  (word! (mut out) (: 0xF280001F u32)))
+
+;;; Where such code, now that it ends at `end`, has the call itself, and the class before it. (It
+;;; may have to be moved a little to be where HotSpot can write it.)
+(defstruct Placed [(call i64) (cache i64)])
+(defn place-call! [(code (mut (ArrayList u8))) (end i64) (by-class bool) (known bool)] (-> Placed)
+  (Placed :call (- end 16) :cache (- end 28)))
+
+;;; The nmethod entry barrier: when the guard in the code is not the thread's, a stub of
+;;; HotSpot's decides whether the code may be entered. HotSpot finds the guard by the load of
+;;; it, which it is told is in the data section. Where it is, now that it is at `at`.
+(const BARRIER-WRITES (| (: 0x300 u64) (: 0x40000000 u64)))
+(const BARRIER-LOADS true)
+(defn barrier! [(out (mut (ArrayList u8))) (disarmed i64) (stub u64)] (-> void)
+  (word! (mut out) (load-literal-w (: 8 u32)))                      ; the guard
+  (load-w! (mut out) (: 9 u32) THREAD disarmed)
+  (compare-w! (mut out) (: 8 u32) (: 9 u32))
+  (skip-if-equal! (mut out) 5)
+  (address! (mut out) (: 8 u32) stub)
+  (blr! (mut out) (: 8 u32)))
+(defn place-barrier! [(code (mut (ArrayList u8))) (at i64)] (-> i64) at)
+
+;;; Is the receiver of the class that called this? If not, HotSpot sees to the call, by `miss`.
+(defn verify! [(code (mut (ArrayList u8))) (offset i64) (shift i64) (base i64) (miss u64)] (-> void)
+  (if (< shift 0)
+      (load! (mut code) (: 8 u32) (: 1 u32) offset)
+      (do (load-w! (mut code) (: 8 u32) (: 1 u32) offset)
+          (when (!= shift 0) (shift-left! (mut code) (: 8 u32) (: 8 u32) shift))
+          (when (!= base 0)
+            (address! (mut code) (: 10 u32) (p/cast u64 base))
+            (add! (mut code) (: 8 u32) (: 8 u32) (: 10 u32)))))
+  (compare! (mut code) (: 8 u32) (: 9 u32))
+  (skip-if-equal! (mut code) 5)
+  (go! (mut code) miss)
+  (align! (mut code) 32))
+
+;;; The verified entry, which HotSpot overwrites with a jump, and the stack bang.
+(defn front! [(code (mut (ArrayList u8))) (bang i64)] (-> void)
+  (nop! (mut code))
+  (parts! (mut code) (: 9 u32) (cast u64 bang) 2)
+  (word! (mut code) (: 0xCB2963E9 u32))                             ; sub x9, sp, x9
+  (store! (mut code) ZR (: 9 u32) 0)
+  (align! (mut code) 32))
+;;; What goes before it if `verify!` does not.
+(defn before-front! [(code (mut (ArrayList u8)))] (-> void) (do))
+
+;;; An exception that comes out of a call: where, and it, into the thread, and on to `to`.
+(defn thrown! [(code (mut (ArrayList u8))) (pc i64) (exception i64) (to u64)] (-> void)
+  (store! (mut code) (: 3 u32) THREAD pc)
+  (store! (mut code) (: 0 u32) THREAD exception)
+  (go! (mut code) to))
+;;; Out of a method with an exception: its frame of `frame` bytes away, and on to `to`.
+(defn leave-method! [(code (mut (ArrayList u8))) (frame i64) (to u64)] (-> void)
+  (drop! (mut code) (- frame 16))
+  (leave! (mut code))
+  (go! (mut code) to))
+;;; Where a frame goes back to that HotSpot has taken the code away from.
+(defn taken-away! [(code (mut (ArrayList u8))) (to u64)] (-> void)
+  (word! (mut code) (near-address LR))
+  (go! (mut code) to))
+
+;;; A jump that somebody aims, by where it is; and a call or jump by name, by its relocation.
+(def JUMP [(: 0x00 u8) 0x00 0x00 0x14])
+(defn aim-jump! [(code (mut (ArrayList u8))) (from i64) (to i64)] (-> void) (aim! (mut code) from to))
+(const BY-NAME asm/R-BRANCH26)
+
+;;; What is at `at` for a relocation of `kind`, that names a word of the data section: made one
+;;; instruction, whose place HotSpot is told, or -1 if there is nothing to tell. (Stogir makes
+;;; an address in two steps, its page and where in that; the data is as near as one reaches.)
+(defn near! [(code (mut (ArrayList u8))) (at i64) (kind i64)] (-> i64)
+  (let [w (word-at code at)
+        r (& w (: 31 u32))]
+    (cond (= kind asm/R-PAGE21) (do (set-word! (mut code) at (: 0xD503201F u32)) -1)
+          (= kind asm/R-PAGEOFF12)
+            (do (cond (= (& w (: 0xFFC00000 u32)) (: 0x91000000 u32)) (set-word! (mut code) at (near-address r))
+                      (= (& w (: 0xFFC00000 u32)) (: 0xF9400000 u32)) (set-word! (mut code) at (load-literal r))
+                      :else (panic "a word of the data section is used by instruction {:x}, which is none that is known" w))
+                at)
+          :else (panic "a word of the data section is found by a relocation of kind {}" kind))))
+
+;;; Of the VM's thread, where it says what a stub needs.
+(defstruct Anchor [(sp i64) (fp i64) (pc i64) (result i64) (pending i64)])
+
+;;; Exception x0 out of a method whose frame is gone, to where x30 returns to: the VM says
+;;; what is there for it, and is given the exception in x0 and that place in x3.
+(defn unwind! [(out (mut (ArrayList u8))) (entry u64)] (-> void)
+  (word! (mut out) (: 0xA9BF03FE u32))                         ; stp x30, x0, [sp, #-16]!
+  (mov! (mut out) (: 0 u32) THREAD)
+  (mov! (mut out) (: 1 u32) LR)
+  (address! (mut out) (: 8 u32) entry)
+  (blr! (mut out) (: 8 u32))
+  (mov! (mut out) (: 1 u32) (: 0 u32))
+  (word! (mut out) (: 0xA8C103FE u32))                         ; ldp x30, x0, [sp], #16
+  (mov! (mut out) (: 3 u32) LR)
+  (br! (mut out) (: 1 u32)))
+
+;;; A call of x9, which takes the thread and x1 on, may stop the thread and move objects,
+;;; and leaves an object in the thread: that in x0. An exception it leaves instead goes
+;;; out of here as out of a method. Where the call returns to.
+(defn vm-call! [(out (mut (ArrayList u8))) (t Anchor) (entry u64)] (-> i64)
+  (let [sp (.sp t) fp (.fp t) pc (.pc t) result (.result t) pending (.pending t)]
+    (enter! (mut out))
+    (store! (mut out) FP THREAD fp)
+    (let [at (len out)]
+      (word! (mut out) (: 0 u32))                              ; adr x10, where it returns to
+      (store! (mut out) (: 10 u32) THREAD pc)
+      (mov-sp! (mut out) (: 10 u32) SP)
+      (store! (mut out) (: 10 u32) THREAD sp)
+      (mov! (mut out) (: 0 u32) THREAD)
+      (blr! (mut out) (: 9 u32))
+      (let [returns (len out)]
+        (set-word! (mut out) at (| (near-address (: 10 u32)) (<< (cast u32 (/ (- returns at) 4)) 5)))
+        (store! (mut out) ZR THREAD sp)
+        (store! (mut out) ZR THREAD fp)
+        (store! (mut out) ZR THREAD pc)
+        (load! (mut out) (: 0 u32) THREAD result)
+        (store! (mut out) ZR THREAD result)
+        (load! (mut out) (: 10 u32) THREAD pending)
+        (leave! (mut out))
+        (skip-if-zero! (mut out) (: 10 u32) (+ 2 (unwind-length entry)))
+        (store! (mut out) ZR THREAD pending)
+        (mov! (mut out) (: 0 u32) (: 10 u32))
+        (unwind! (mut out) entry)
+        (ret! (mut out))
+        returns))))
+
+(defn unwind-length [(entry u64)] (-> i64)
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (unwind! (mut out) entry)
+    (let [n (/ (len out) 4)] (free! (mut out)) n)))

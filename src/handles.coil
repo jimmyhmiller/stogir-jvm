@@ -8,13 +8,21 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :use [Site])
-(import "jvm.build" :use [Build object-of not-null!])
+(import "jvm.build" :use [Build object-of object! not-null!])
 
 ;;; MethodHandle's own methods that call by one, as Glue numbers them: invokeBasic, which is
 ;;; called on the handle, and those that take a MemberName last.
 (const BASIC 1)
 (const TO-VIRTUAL 4)
 (const TO-INTERFACE 5)
+
+;;; The call `s` by a method handle that only counts its calls, if that is what it is, made one by
+;;; what that calls.
+(defn within! [(b (ptr Build)) (s (ptr Site))] (-> void)
+  (when (= (ask/ask (.asker b) ask/CALLEE-FACT (.handle (.callee s)) 7) BASIC)
+    (let [by (object-of b (get (.values s) 0))
+          in (if (< by 0) by (ask/ask (.asker b) ask/WITHIN by 0))]
+      (when (!= in by) (set! (field s values) 0 (object! b in))))))
 
 ;;; The method the call `s` goes to if that is known, or -1.
 (defn target [(b (ptr Build)) (s (ptr Site))] (-> i64)
@@ -32,8 +40,7 @@
                 :else (ask/ask a ask/ONLY m 0))))))
 
 ;;; The call `s` as one of the method `m` it goes to: with the same arguments, but for the
-;;; MemberName. HotSpot finds what is called by the instruction, so where it is called after
-;;; all, it is `s` that is done.
+;;; MemberName.
 (defn straight [(b (ptr Build)) (s (ptr Site)) (m i64)] (-> Site)
   (let [a (.asker b)
         static (= (ask/ask a ask/CALLEE-FACT m 1) 1)

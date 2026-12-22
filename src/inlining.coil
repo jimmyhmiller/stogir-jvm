@@ -9,12 +9,12 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :use [Site])
-(import "jvm.build" :use [Build inlined? code-of class-of])
+(import "jvm.build" :use [Build inlined? code-of class-of bound-of rare?])
 (import "native-backend.jit.loops" :as loops)
 
 ;;; A method a call may go to, if the receiver's class is `klass`, or whatever it is if
-;;; that is 0.
-(defstruct Way [(klass i64) (method i64)])
+;;; that is 0; `type` is that class by its handle, or -1. `share` of a thousand calls go there.
+(defstruct Way [(klass i64) (type i64) (method i64) (share i64)])
 
 ;;; The ways a call goes, tried in order, and what if it is none of them: that cannot be,
 ;;; it is left to the interpreter, which finds out what else comes, or it is called by its
@@ -23,6 +23,13 @@
 (const NEVER 0)
 (const TRAP 1)
 (const CALL 2)
+
+;;; How many classes are asked for one after another, of how many of a thousand calls one of
+;;; several has to be, and how many all of them are to be. (C2 is told of two, and asks for
+;;; either both or one that is at least MOST.)
+(const MANY 4)
+(const WORTH 50)
+(const MOST 900)
 
 (const TYPE-CHECKED 6)          ; DeoptimizationReason.TypeCheckedInliningViolated
 
@@ -33,46 +40,52 @@
         (mut ways) (ArrayList::new [Way] (malloc-allocator))
         (mut rest) NEVER]
     (if (or (.static c) (or (= (.op s) bc/INVOKESPECIAL) (.bound c)))
-        (push! (mut ways) (Way :klass 0 :method (.handle c)))
+        (push! (mut ways) (Way :klass 0 :type -1 :method (.handle c) :share 1000))
         (let [class (class-of b (get (.values s) 0))
               sure (if (< class 0) -1 (concrete a c m class))
               only (cond (>= sure 0) sure
                          (= (.op s) 182) (ask/ask a ask/ONLY (.handle c) 0)
-                         :else -1)]
+                         :else -1)
+              only (if (>= only 0) only (let [t (bound-of b (get (.values s) 0))] (if (< t 0) -1 (ask/ask a ask/ONLY-OF (.handle c) t))))]
           (if (>= only 0)
-              (push! (mut ways) (Way :klass 0 :method only))
-              (let [n (ask/ask a ask/RECEIVER m (* 8 (.at s)))
-                    others (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 1))      ; of a thousand, those not told of
-                    first (way a c m (.at s) 0)
-                    second (way a c m (.at s) 1)
-                    trusted (= (ask/ask a ask/LEFT m TYPE-CHECKED) 0)]
+              (push! (mut ways) (Way :klass 0 :type -1 :method only :share 1000))
+              (let [n (ask/ask a ask/RECEIVER m (* 256 (.at s)))
+                    others (ask/ask a ask/RECEIVER m (+ (* 256 (.at s)) 1))    ; of a thousand, those not told of
+                    trusted (= (ask/ask a ask/LEFT m TYPE-CHECKED) 0)
+                    (mut told-of) 0]                                          ; and those the ways are for
                 (set! rest CALL)
-                (cond (or (< (.method first) 0) (= n 0)) (do)
-                      (and (= n 1) (= others 0)) (do (push! (mut ways) first) (when trusted (set! rest TRAP)))
-                      (and (= n 2) (and (= others 0) (>= (.method second) 0)))
-                        (do (push! (mut ways) first) (push! (mut ways) second) (when trusted (set! rest TRAP)))
-                      (>= (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 4)) 900) (push! (mut ways) first)
+                (for [k (range 0 (min n MANY))]
+                  (let [w (way a c m (.at s) k)]
+                    ; Of many, only what is worth asking for.
+                    (when (and (= (len ways) k) (and (>= (.method w) 0) (or (= k 0) (or (>= (.share w) WORTH) (= others 0)))))
+                      (push! (mut ways) w)
+                      (set! told-of (+ told-of (.share w))))))
+                ; The interpreter counts on meanwhile: of no class at all, though none is said to be
+                ; missing, nothing is known.
+                (cond (and (> n 0) (and (= others 0) (= (len ways) n))) (when (and trusted (<= n 2)) (set! rest TRAP))
+                      (and (> (len ways) 0) (>= (.share (get ways 0)) MOST)) (while (> (len ways) 1) (pop! (mut ways)))
+                      (< told-of MOST) (clear! (mut ways))
                       :else (do))
                 (when (and (told?) (= (len ways) 0))
                   (say b (.at s) "called by its class" (.handle c)
-                       (format (malloc-allocator) "{} classes, {} of 1000 others; the first is {} of 1000" n others (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 4)))))))))
+                       (format (malloc-allocator) "{} classes, {} of 1000 others; the first is {} of 1000" n others (ask/ask a ask/RECEIVER m (+ (* 256 (.at s)) 3)))))))))
     (Plan :ways ways :rest rest)))
 
 ;;; That of the `k`-th most frequent class of receiver at instruction `at` of method `m`,
 ;;; its method -1 if there is none.
 (defn way [(a (ptr ask/Asker)) (c link/Callee) (m i64) (at i64) (k i64)] (-> Way)
-  (let [t (ask/ask a ask/RECEIVER m (+ (* 8 at) (+ 2 k)))]
+  (let [t (ask/ask a ask/RECEIVER m (+ (* 256 at) (+ 2 (* 2 k))))]
     (if (< t 0)
-        (Way :klass 0 :method -1)
-        (Way :klass (ask/ask a ask/TYPE-FACT t 0) :method (concrete a c m t)))))
+        (Way :klass 0 :type -1 :method -1 :share 0)
+        (Way :klass (ask/ask a ask/TYPE-FACT t 0) :type t :method (concrete a c m t) :share (ask/ask a ask/RECEIVER m (+ (* 256 at) (+ 3 (* 2 k))))))))
 
 ;;; The method that a call of `c` in method `m` is of if the receiver is of class `t`, or -1.
 (defn concrete [(a (ptr ask/Asker)) (c link/Callee) (m i64) (t i64)] (-> i64)
   (ask/ask a ask/CONCRETE (.handle c) (+ t (<< m 32))))
 
 ;;; Bytes of bytecode: what is worth inlining unless it is seldom called, what is if it is
-;;; called often, and how much goes into one method (MaxInlineSize, FreqInlineSize,
-;;; DesiredMethodLimit); how many methods deep, and how often the same.
+;;; called often, and how much goes into one method, whether that is itself inlined or not
+;;; (MaxInlineSize, FreqInlineSize, DesiredMethodLimit); how many methods deep, and how often the same.
 (const SMALL 35)
 (const LARGE 325)
 (const LIMIT 8000)
@@ -84,7 +97,7 @@
 (const TRIVIAL 6)
 ;;; How many values the graph has when no more goes into it, whatever it is
 ;;; (LiveNodeCountInliningCutoff).
-(const FULL 40000)
+(const FULL 120000)
 ;;; Often is once in so many times its caller is entered, and seldom less than once in so many
 ;;; (InlineFrequencyRatio, MinInlineFrequencyRatio); or, where nobody counted how often that
 ;;; is, often is more than so many times.
@@ -96,13 +109,13 @@
 (const FORMS 100)
 (const SAME-FORM 8)
 
-;;; Whether `method`, called at `at` in `b`, is inlined.
-(defn inlined-there? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
-  (let [yes (worth? b at method)]
+;;; Whether `method`, called at `at` in `b` by `share` of a thousand calls there, is inlined.
+(defn inlined-there? [(b (ptr Build)) (at i64) (method i64) (share i64)] (-> bool)
+  (let [yes (worth? b at method share)]
     (when (told?)
       (say b at (if yes "inlined" "called") method
            (format (malloc-allocator) "{} bytes, run {} times in {}; {} so far, {} deep, {} the same"
-                   (ask/ask (.asker b) ask/CALLEE-FACT method 3) (executions b at) (entries b) (.size (.whole b)) (deep b) (times b method))))
+                   (ask/ask (.asker b) ask/CALLEE-FACT method 3) (executions b at) (entries b) (.size b) (deep b) (times b method))))
     yes))
 
 ;;; STOGIR_JVM_INLINING: say of each call what is done, and by what.
@@ -125,11 +138,12 @@
 (defn cost [(a (ptr ask/Asker)) (method i64)] (-> i64)
   (if (or (= (ask/ask a ask/CALLEE-FACT method 6) 1) (= (ask/ask a ask/CALLEE-FACT method 4) 1)) 1 (ask/ask a ask/CALLEE-FACT method 3)))
 
-(defn worth? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
+(defn worth? [(b (ptr Build)) (at i64) (method i64) (share i64)] (-> bool)
   (let [a (.asker b)
         size (ask/ask a ask/CALLEE-FACT method 3)]
     (cond (not (.inlining (.whole b))) false
           (< size 0) false
+          (and (.form (.method b)) (rare? b at)) false
           (> (len (.values (.f b))) FULL) false
           (= (ask/ask a ask/CALLEE-FACT method 6) 1) (and (< (forms b) FORMS) (<= (times b method) SAME-FORM))
           (or (> (deep b) DEEPEST) (> (times b method) 1)) false
@@ -137,8 +151,9 @@
           ; What is about to throw is not where the time goes, unless that is what is compiled.
           (and (= (ask/ask a ask/CALLEE-FACT method 8) 1) (= (ask/ask a ask/CALLEE-FACT 0 8) 0)) false
           (<= size TRIVIAL) true
-          (or (> size LARGE) (> (+ (.size (.whole b)) size) LIMIT)) false
-          :else (let [count (executions b at)
+          (or (> size LARGE) (> (+ (.size b) size) LIMIT)) false
+          :else (let [all (executions b at)
+                      count (if (> all 0) (/ (+ (* all share) 999) 1000) all)
                       entered (entries b)
                       made (ask/ask a ask/CALLEE-FACT method 10)]
                   (cond (= count 0) false

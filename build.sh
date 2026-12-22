@@ -8,11 +8,11 @@ source ./env.sh
 mkdir -p build/classes
 if [[ ${1:-all} != coil ]]; then
     exports=()
-    for p in services runtime meta hotspot code code.site common aarch64 hotspot.aarch64; do exports+=(--add-exports "jdk.internal.vm.ci/jdk.vm.ci.$p=ALL-UNNAMED"); done
+    for p in services runtime meta hotspot code code.site common aarch64 hotspot.aarch64 amd64 hotspot.amd64; do exports+=(--add-exports "jdk.internal.vm.ci/jdk.vm.ci.$p=ALL-UNNAMED"); done
     "$JAVA_HOME/bin/javac" -d build/classes "${exports[@]}" --add-modules jdk.internal.vm.ci -Xlint:-options java/stogir/*.java
     mkdir -p build/classes/META-INF/services
     cp META-INF/services/* build/classes/META-INF/services/
 fi
 if [[ ${1:-all} != java ]]; then
-    coil build src/glue.coil --shared -O2 -o build/libstogir-jvm.dylib
+    coil build src/glue.coil --shared -O2 -o "build/libstogir-jvm.$library"
 fi

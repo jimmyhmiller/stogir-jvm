@@ -9,7 +9,7 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [enter! Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
+(import "jvm.build" :use [enter! Build leaf-call! code-of tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! bound-of unmade-of site-of part-kind Unmade Part within? bounded! HELD IS IN-ARRAY elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call! op2! type-of])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -207,7 +207,7 @@
           (= e bc/LONG) (give! b bc/LONG (element-load! b cop/T-I64 p 8 false e))
           (= e bc/FLOAT) (give! b bc/FLOAT (element-load! b cop/T-F32 p 4 false e))
           (= e bc/DOUBLE) (give! b bc/DOUBLE (element-load! b cop/T-F64 p 8 false e))
-          (= e bc/OBJECT) (give! b bc/OBJECT (reference! b p 0 (elements e) false))
+          (= e bc/OBJECT) (give! b bc/OBJECT (bounded! b (reference! b p 0 (elements e) false) (cast i64 array) IN-ARRAY))
           :else (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p (if (= e 1) 1 2) (!= e 3) e) 0)))))
 
 (defn array-store! [(b (ptr Build)) (at i64) (op i64)] (-> void)
@@ -289,10 +289,32 @@
                   (= op 180) (do (not-null! b at (peek b 0 bc/OBJECT))
                                  (let [o (take! b bc/OBJECT)
                                        y (link/field-of (.asker b) x (object-of b o))]
-                                   (give! b (field-kind x) (if (= (.constant y) 0) (field-load! b x o) (known-value! b y)))))
+                                   (give! b (field-kind x) (cond (>= (unmade-of b o) 0) (cir/use-var! (.f b) (.var (part b o x)))
+                                                                    (= (.constant y) 0) (field-load! b x o)
+                                                                    :else (known-value! b y)))))
                   :else (do (not-null! b at (peek b 1 bc/OBJECT))
-                            (let [v (take! b (field-kind x)) o (take! b bc/OBJECT)] (field-store! b x o v))))
+                            (let [v (take! b (field-kind x)) o (take! b bc/OBJECT)]
+                              (if (>= (unmade-of b o) 0)
+                                  (cir/def-var! (.f b) (.var (part b o x)) (as-kept! b (.kind x) v))
+                                  (field-store! b x o v)))))
             true))))
+
+;;; Where the field `x` of `o` is, which was never made.
+(defn part [(b (ptr Build)) (o u32) (x link/Field)] (-> Part)
+  (let [w (.whole b)
+        u (get (.unmade w) (unmade-of b o))
+        (mut i) (.first u)]
+    (while (and (< i (+ (.first u) (.count u))) (!= (.offset (get (.parts w) i)) (.offset x))) (set! i (+ i 1)))
+    (when (= i (+ (.first u) (.count u))) (panic "an object that was not made has no field at {}" (.offset x)))
+    (get (.parts w) i)))
+
+;;; What is read of a field of `kind` once `v` was stored there: of less than an int, that much.
+(defn as-kept! [(b (ptr Build)) (kind i64) (v u32)] (-> u32)
+  (let [part (if (= kind 1) cop/T-I8 cop/T-I16)
+        bits (if (= kind 1) 8 16)]
+    (cond (= kind 0) (op2! b cop/OP-AND bc/INT v (int! b 1))
+          (< kind bc/INT) (op1! b (if (= kind 3) cop/OP-ZEXT cop/OP-SEXT) cop/T-I32 (op1! b cop/OP-TRUNC part v 0) bits)
+          :else v)))
 
 ;;; A field's value that stays.
 (defn known-value! [(b (ptr Build)) (x link/Field)] (-> u32)
@@ -313,6 +335,7 @@
         ty (if (= k bc/FLOAT) cop/T-F32 (if (= k bc/DOUBLE) cop/T-F64 cop/T-I64))]
     (cond (= k bc/OBJECT)
             (let [v (reference! b o (.offset x) group (.volatile x))]
+              (when (>= (.handle x) 0) (bounded! b v (.handle x) HELD))
               ; What is read out of a Reference is in use from now on, whatever the collector found.
               (when (and (.referent x) (.regions (.vm b))) (note-value! b v))
               v)
@@ -424,13 +447,45 @@
   (let [t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) bc/NEW)]
     (if (or (not (.known t)) (= (.size t) 0))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
+        (if (spared! b at t) true
         (let [klass [(long! b (.klass t))]
               m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)]
           (clear! b (.object m) t)
           (let [o (done! b m)]
             (is-one-of! b o (.handle t))
             (give! b bc/OBJECT o))
-          true))))
+          true)))))
+
+;;; An object with more fields than this is always made.
+(const FIELDS 32)
+
+;;; Whether the `new` of a `t` at `at` makes nothing for now, but keeps the fields in variables.
+(defn spared! [(b (ptr Build)) (at i64) (t link/Type)] (-> bool)
+  (let [w (.whole b)
+        f (.f b)
+        a (.asker b)
+        n (if (.spares (.vm b)) (ask/ask a ask/TYPE-FACT (.handle t) 4) -1)
+        site (site-of b at)
+        (mut yes) (and (>= n 0) (<= n FIELDS))]
+    (for [s (.needed (.vm b))] (when (= s site) (set! yes false)))
+    (when yes
+      ; Stands for it, a value like no other that is dropped if nothing uses it.
+      (let [v (cir/op1! f cop/OP-BITCAST cop/T-I64 (long! b 0) 0 0)
+            first (len (.parts w))]
+        (for [i (range 0 n)]
+          (let [kind (ask/ask a ask/TYPE-FACT (.handle t) (+ 9 (* 2 i)))
+                (mut p) (Part :offset (ask/ask a ask/TYPE-FACT (.handle t) (+ 8 (* 2 i))) :kind kind :var (cir/none))
+                k (part-kind p)]
+            (set! (.var p) (cir/new-var! f (type-of k)))
+            (cir/def-var! f (.var p) (cond (= k bc/INT) (int! b 0)
+                                           (= k bc/FLOAT) (float-bits! b 0)
+                                           (= k bc/DOUBLE) (double-bits! b 0)
+                                           :else (long! b 0)))
+            (push! (field w parts) p)))
+        (push! (field w unmade) (Unmade :value v :type (.handle t) :site site :first first :count n))
+        (is-one-of! b v (.handle t))
+        (give! b bc/OBJECT v)))
+    yes))
 
 ;;; An array longer than this, or whose length is negative, the VM makes.
 (const LONGEST 65536)
@@ -482,6 +537,9 @@
 
 ;;; The class of object `o`, which is not null.
 (defn klass! [(b (ptr Build)) (o u32)] (-> u32)
+  (let [t (class-of b o)]
+    (if (>= t 0) (long! b (ask/ask (.asker b) ask/TYPE-FACT t 0)) (klass-in! b o))))
+(defn klass-in! [(b (ptr Build)) (o u32)] (-> u32)
   (let [f (.f b)
         vm (.vm b)
         shift (.klass-shift vm)
@@ -556,15 +614,20 @@
   (let [k (klass! b o) of (long! b (.klass t))]
     (if (.leaf t) (icmp! b cir/P-EQ k of) (extends! b k of (long! b (.check t))))))
 
-;;; Whether the reference `o` is surely one, and of type `t`.
-(defn surely? [(b (ptr Build)) (o u32) (t link/Type)] (-> bool)
-  (let [k (class-of b o)]
-    (and (.known t) (and (>= k 0) (= (ask/ask (.asker b) ask/EXTENDS k (.handle t)) 1)))))
+;;; Whether the reference `o` is surely one, and of type `t`; and whether it is if it is one.
+(defn surely? [(b (ptr Build)) (o u32) (t link/Type)] (-> bool) (extends? b (class-of b o) t))
+(defn unless-null? [(b (ptr Build)) (o u32) (t link/Type)] (-> bool) (and (.known t) (within? b o (.handle t))))
+(defn extends? [(b (ptr Build)) (k i64) (t link/Type)] (-> bool)
+  (and (.known t) (and (>= k 0) (= (ask/ask (.asker b) ask/EXTENDS k (.handle t)) 1))))
 
 ;;; checkcast (192) and instanceof (193). Whether the code goes on.
 (defn cast! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
   (let [t (link/type-at (.asker b) (.handle (.method b)) (bc/u2 (code-of b) (+ at 1)) op)]
-    (cond (not (surely? b (peek b 0 bc/OBJECT) t)) (ask-type! b at op t)
+    (cond (and (= op 192) (unless-null? b (peek b 0 bc/OBJECT) t)) true
+          ; Of a class that is known, and is not that.
+          (and (= op 193) (and (.known t) (and (>= (class-of b (peek b 0 bc/OBJECT)) 0) (not (surely? b (peek b 0 bc/OBJECT) t)))))
+            (do (take! b bc/OBJECT) (give! b bc/INT (int! b 0)) true)
+          (not (surely? b (peek b 0 bc/OBJECT) t)) (ask-type! b at op t)
           (= op 192) true
           :else (do (take! b bc/OBJECT) (give! b bc/INT (int! b 1)) true))))
 (defn ask-type! [(b (ptr Build)) (at i64) (op i64) (t link/Type)] (-> bool)
@@ -578,10 +641,16 @@
     (enter! f some)
     (if (not (.known t))
         (trap! b at (.unresolved-trap (.vm b)))
-        (let [ok (is! b o t)]
+        (let [ok (if (unless-null? b o t) (long! b 1) (is! b o t))]
           (if (= op 192) (check! b at ok (.cast-trap (.vm b))) (cir/def-var! f r ok))
           (cir/br! f on)))
     (enter! f on)
+    ; What is known of it from here on is known of another value: elsewhere it is not so.
+    (when (and (= op 192) (.known t))
+      (let [v (take! b bc/OBJECT)
+            was (bound-of b v)
+            same (bounded! b (tracked! b (cir/op1! f cop/OP-COPY cop/T-I64 v 0 0)) (.handle t) IS)]
+        (give! b bc/OBJECT (if (< was 0) same (bounded! b same was IS)))))
     (when (= op 193)
       (take! b bc/OBJECT)
       (give! b bc/INT (as-int! b (cir/use-var! f r))))

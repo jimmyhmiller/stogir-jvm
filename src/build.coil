@@ -12,7 +12,8 @@
 (import "native-backend.jit.code" :as code)
 (import "native-backend.jit.loops" :as loops)
 (import "native-backend.jit.rounds" :as rounds)
-(import "jvm.a64" :as a64)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "jvm.a64" :as cpu) (import "jvm.x64" :as cpu))
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.method" :use [Method])
@@ -20,7 +21,7 @@
 ;;; A call HotSpot has control in: the call, and from which of the `frames` on, how many,
 ;;; what it was doing is: the method compiled, then each that was inlined into the one
 ;;; before. Of a call of a Java method also which (its handle), and how (STATIC ...).
-(defstruct Poll [(call u32) (first i64) (frames i64) (kind i64) (callee i64) (how i64)])
+(defstruct Poll [(call u32) (first i64) (frames i64) (kind i64) (callee i64) (how i64) (told i64) (tells i64)])
 
 ;;; What a method was doing: which (its handle), the instruction the interpreter goes on
 ;;; at, whether that is a call that is being done, how many locks are held, and from where
@@ -38,10 +39,24 @@
 (const SPECIAL 1)
 (const VIRTUAL 2)
 (const INTERFACE 3)
+(const KNOWN 4)                    ; to one the instruction does not name
 
-;;; Of a slot at a poll: its kind (bc/ILLEGAL for one not wanted, bc/HALF for the second
+;;; Of a slot at a poll, or a field of an object that was never made (`unmade` is which one it
+;;; is itself, or -1): its kind (bc/ILLEGAL for one not wanted, bc/HALF for the second
 ;;; of a long or a double) and whether a value is shown for it.
-(defstruct Slot [(kind u8) (shown bool)])
+(defstruct Slot [(kind u8) (shown bool) (unmade i64)])
+
+;;; An object that was never made, as nothing but this code sees it: the value that stands for
+;;; it, its type, the `new` it is of (site-of), and from where in `parts` on, how many, its
+;;; fields are, each in a variable. Whoever goes on somewhere else from a Poll is told what is
+;;; in them, and makes it then. That nothing else is done with it shows once the function is
+;;; built: nothing is left that uses the value. If something is, it is built again with
+;;; that one made.
+(defstruct Unmade [(value u32) (type i64) (site u64) (first i64) (count i64)])
+(defstruct Part [(offset i64) (kind i64) (var u32)])
+
+;;; One of those that a Poll has to tell of, and from where in `slots` on what is in it is.
+(defstruct Told [(unmade i64) (first i64)])
 
 ;;; What the compile knows of the VM, to put in the code.
 ;;; A method that is done in place of a call of it (intrinsics.coil), by the VM's number for
@@ -83,6 +98,9 @@
    ; that says how big one is, whether it is ready (as `ready`), and what it is as an object.
    (class-klass i64) (class-array-klass i64) (layout i64) (state i64) (ready i64) (mirror i64)
    (no-klass i64)                    ; an inline cache's class before it has one
+   (compiled-entry i64)              ; where a method says where its code is
+   (needed (ArrayList u64))          ; the `new`s whose objects have to be made, as site-of has them
+   (spares bool)                     ; whether the others are not
    (post-exceptions i64)])           ; where in the thread it says a debugger wants to see them
 
 ;;; A block to write: an edge from `from` to `to` (go!), or if `from` is -2 the outer head
@@ -100,10 +118,25 @@
 ;;; A value that is always the reference HotSpot knows by `handle`.
 (defstruct Fixed [(value u32) (handle i64)])
 
+;;; What is said of the class of the object `value`, if it is one: `which` is IS if type `of` is
+;;; that or extended by it, or -1 for nothing after all; HELD or RETURNED for what field or method
+;;; `of` is declared to hold or return; IN-ARRAY for what the array that is value `of` holds; or
+;;; which argument of method `of` it is. The first is what the others come to once somebody asks.
+(defstruct Bound [(value u32) (of i64) (which i64)])
+(const RETURNED -1)
+(const HELD -2)
+(const IS -3)
+(const IN-ARRAY -4)
+
 (defstruct Whole
   [(objects (ArrayList i64))       ; the references in the words of the data section, by their handles
    (fixed (ArrayList Fixed))       ; the values that are references known now
    (made (ArrayList Fixed))        ; and those that are objects of just the class of that handle
+   (bounds (ArrayList Bound))
+   (unmade (ArrayList Unmade))
+   (parts (ArrayList Part))
+   (told (ArrayList Told))
+   (tells i64)                     ; from where in `told` on the ones of the Poll being made are
    (odds (ArrayList Odds))
    (polls (ArrayList Poll))
    (frames (ArrayList Frame))
@@ -111,17 +144,20 @@
    (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
    (catches bool)                  ; whether an exception may be for something here
    (inlining bool)                 ; whether methods are inlined
-   (size i64)                      ; how many bytes of bytecode were, as inlining/cost has it
    (reason String)])               ; why it cannot be compiled
 
 (defn whole [(inlining bool)] (-> Whole)
   (let [heap (malloc-allocator)]
-    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :made (ArrayList::new [Fixed] heap) :odds (ArrayList::new [Odds] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
-           :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :size 0 :reason "")))
+    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :made (ArrayList::new [Fixed] heap) :bounds (ArrayList::new [Bound] heap) :unmade (ArrayList::new [Unmade] heap) :parts (ArrayList::new [Part] heap) :told (ArrayList::new [Told] heap) :tells 0 :odds (ArrayList::new [Odds] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
+           :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :reason "")))
 (defn free-whole! [(w (ptr Whole))] (-> void)
   (free! (field w objects))
   (free! (field w fixed))
   (free! (field w made))
+  (free! (field w bounds))
+  (free! (field w unmade))
+  (free! (field w parts))
+  (free! (field w told))
   (free! (field w odds))
   (free! (field w polls))
   (free! (field w frames))
@@ -141,6 +177,7 @@
    (method (ptr Method))
    (caller (ptr Build))            ; null of the one asked for
    (call-at i64)                   ; the instruction of the caller's that calls this one
+   (size i64)                      ; how many bytes of bytecode it has with what is inlined in it, as inlining/cost has it
    (after u32)                     ; where it goes on, once this returned; the result is in `result`
    (result u32)
    (receiver u32)                  ; the receiver, which is not null; none if there is none
@@ -150,6 +187,7 @@
    (held i64)
    (helds (ArrayList i64))         ; by bci, how many are as the block is entered
    (leaders (ArrayList bool))
+   (rare (ArrayList i64))          ; where blocks start that a branch was counted to hardly ever go to
    (blocks (ArrayList u32))        ; by bci, the block that begins there; none if not yet reached
    (entered (ArrayList u8))        ; by bci, the kinds of the slots as the block is entered
    (depths (ArrayList i64))        ; by bci, the depth of the stack then; -1 if not reached
@@ -351,7 +389,7 @@
 
 ;;; The thread that runs the code, for something in it. Read each time: after a call it
 ;;; may be another.
-(defn thread! [(b (ptr Build))] (-> u32) (cir/op0! (.f b) cop/OP-HELD cop/T-I64 (cast i64 a64/THREAD) 0))
+(defn thread! [(b (ptr Build))] (-> u32) (cir/op0! (.f b) cop/OP-HELD cop/T-I64 (cast i64 cpu/THREAD) 0))
 
 ;;; The reference that HotSpot knows by `handle`, from the word of the data section it is
 ;;; kept in, where a collector changes it.
@@ -383,6 +421,40 @@
         (ask/ask (.asker b) ask/TYPE-OF h 0)
         (do (for [x (.made (.whole b))] (when (= (.value x) r) (set! found (.handle x))))
             found))))
+
+;;; `v`, if it is not null, is an object of a class that `of` and `which` say, as Bound has it.
+(defn bounded! [(b (ptr Build)) (v u32) (of i64) (which i64)] (-> u32)
+  (push! (field (.whole b) bounds) (Bound :value (cir/resolve (.f b) v) :of of :which which))
+  v)
+
+;;; The most that is known of that: a type, or -1.
+(defn bound-of [(b (ptr Build)) (v u32)] (-> i64)
+  (let [r (cir/resolve (.f b) v)
+        (mut best) -1]
+    (for [i (range 0 (len (.bounds (.whole b))))]
+      (when (= (.value (get (.bounds (.whole b)) i)) r)
+        (let [x (get (.bounds (.whole b)) i)
+              t (cond (= (.which x) IS) (.of x)
+                      (= (.which x) IN-ARRAY) (let [all (bound-of b (cast u32 (.of x)))] (if (< all 0) -1 (ask/ask (.asker b) ask/ELEMENT all 0)))
+                      :else (ask/ask (.asker b) ask/DECLARED (.of x) (.which x)))]
+          (set! (field (.whole b) bounds) i (Bound :value r :of t :which IS))
+          (when (and (>= t 0) (or (< best 0) (= (ask/ask (.asker b) ask/EXTENDS t best) 1))) (set! best t)))))
+    best))
+
+;;; Whether that `v`, if it is not null, is a `type` is known.
+(defn within? [(b (ptr Build)) (v u32) (type i64)] (-> bool)
+  (let [r (cir/resolve (.f b) v)
+        (mut yes) false]
+    (bound-of b v)
+    (for [x (.bounds (.whole b))]
+      (when (and (not yes) (and (= (.value x) r) (and (= (.which x) IS) (>= (.of x) 0))))
+        (set! yes (= (ask/ask (.asker b) ask/EXTENDS (.of x) type) 1))))
+    yes))
+
+;;; The bounds from the `n`th to the `to`th hold no more: they did only where what was built
+;;; since is.
+(defn forget! [(b (ptr Build)) (n i64) (to i64)] (-> void)
+  (for [i (range n to)] (set! (field (.whole b) bounds) i (Bound :value (cir/none) :of -1 :which IS))))
 
 ;;; How often `v`, which is 0 or 1, was which; both 0 if nobody counted.
 (defn odds-of [(b (ptr Build)) (v u32)] (-> Odds)
@@ -440,22 +512,33 @@
         heap (malloc-allocator)
         (mut args) (ArrayList::new [u32] heap)
         (mut flags) (ArrayList::new [u32] heap)
-        first (len (.frames w))]
+        first (len (.frames w))
+        tells (len (.told w))]
+    (set! (.tells w) tells)
     (for [i (range 0 (len values))]
       (push! (mut args) (get values i))
       (push! (mut flags) (get registers i)))
     (show-callers! b (mut args))
     (show! b (.bci s) (= (.kind s) JAVA) live (mut args))
+    (tell! b (mut args))
     ; The frame object HotSpot keeps a pc in, so it stays in the frame.
     (push! (mut args) (.rescue w))
     (while (< (len flags) (len args)) (push! (mut flags) (cast u32 cir/AF-SHOWN)))
     (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (.register s) (.clobbers s) code (.result s))]
       (when (.sees s) (cir/shim-sees! f call))
       (cir-maps/site! (.maps b) call)
-      (push! (field w polls) (Poll :call call :first first :frames (- (len (.frames w)) first) :kind (.kind s) :callee (.callee s) :how (.how s)))
+      (push! (field w polls) (Poll :call call :first first :frames (- (len (.frames w)) first) :kind (.kind s) :callee (.callee s) :how (.how s) :told tells :tells (- (len (.told w)) tells)))
       (free! (mut args))
       (free! (mut flags))
       call)))
+
+;;; Whether the block instruction `at` is in is such a one.
+(defn rare? [(b (ptr Build)) (at i64)] (-> bool)
+  (let [(mut start) at (mut yes) false]
+    (when (> (len (.rare b)) 0)
+      (while (not (get (.leaders b) start)) (set! start (- start 1)))
+      (for [r (.rare b)] (when (= r start) (set! yes true))))
+    yes))
 
 ;;; What each caller was doing, the outermost first: the call it is at.
 (defn show-callers! [(b (ptr Build)) (args (mut (ArrayList u32)))] (-> void)
@@ -481,34 +564,70 @@
           (and want (< i (locals b)) (not (value-kind? k)) (!= k bc/HALF))
             (panic "local {} is wanted at {} but nothing is in it" i bci)
           (and want (value-kind? k))
-            (do (push! (mut args) (cir/use-var! f (var-of b i k)))
-                (push! (field w slots) (Slot :kind (cast u8 k) :shown true)))
-          (or whole (and want (= k bc/HALF))) (push! (field w slots) (Slot :kind (cast u8 bc/HALF) :shown false))
-          :else (push! (field w slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false)))))
+            (show-value! b k (cir/use-var! f (var-of b i k)) (mut args))
+          (or whole (and want (= k bc/HALF))) (push! (field w slots) (Slot :kind (cast u8 bc/HALF) :shown false :unmade -1))
+          :else (push! (field w slots) (Slot :kind (cast u8 bc/ILLEGAL) :shown false :unmade -1)))))
     (for [k (range 0 (.held b))]
       (push! (mut args) (cir/use-var! f (.owner (get (.locks b) k))))
       (push! (mut args) (.place (get (.locks b) k))))))
 
+;;; `v`, of kind `k`, as the next of the slots; what is in it, if it was never made, later.
+(defn show-value! [(b (ptr Build)) (k i64) (v u32) (args (mut (ArrayList u32)))] (-> void)
+  (let [w (.whole b)
+        u (if (= k bc/OBJECT) (unmade-of b v) -1)]
+    (push! (field w slots) (Slot :kind (cast u8 k) :shown (< u 0) :unmade u))
+    (if (< u 0)
+        (push! (mut args) v)
+        (when (< (place-told w u (len (.told w))) 0) (push! (field w told) (Told :unmade u :first -1))))))
+
+;;; Which of those the Poll being made tells of, the `to`th of all the last, `u` is, or -1.
+(defn place-told [(w (ptr Whole)) (u i64) (to i64)] (-> i64)
+  (let [(mut found) -1]
+    (for [i (range (.tells w) to)] (when (= (.unmade (get (.told w) i)) u) (set! found (- i (.tells w)))))
+    found))
+
+;;; What is in those that are shown, and in those that are in them.
+(defn tell! [(b (ptr Build)) (args (mut (ArrayList u32)))] (-> void)
+  (let [w (.whole b)
+        (mut i) (.tells w)]
+    (while (< i (len (.told w)))
+      (let [u (.unmade (get (.told w) i))
+            x (get (.unmade w) u)]
+        (set! (field w told) i (Told :unmade u :first (len (.slots w))))
+        (for [k (range (.first x) (+ (.first x) (.count x)))]
+          (let [p (get (.parts w) k)]
+            (show-value! b (part-kind p) (cir/use-var! (.f b) (.var p)) (mut args))))
+        (set! i (+ i 1))))))
+
+(defn part-kind [(p Part)] (-> i64) (if (< (.kind p) bc/INT) bc/INT (.kind p)))
+
+;;; Which object that was never made `v` is, or -1.
+(defn unmade-of [(b (ptr Build)) (v u32)] (-> i64)
+  (let [all (.unmade (.whole b))]
+    (if (= (len all) 0)
+        -1
+        (let [r (cir/resolve (.f b) v) (mut found) -1]
+          (for [i (range 0 (len all))] (when (= (.value (get all i)) r) (set! found i)))
+          found))))
+
+;;; The instruction at `at`, told from the same one inlined elsewhere.
+(defn site-of [(b (ptr Build)) (at i64)] (-> u64)
+  (let [above (if (inlined? b) (site-of (.caller b) (.call-at b)) (: 0 u64))]
+    (+ (* (+ (* above (: 0x9E3779B97F4A7C15 u64)) (cast u64 (+ (.handle (.method b)) 1))) (: 0xD6E8FEB86659FD93 u64)) (cast u64 at))))
+
 (const NOTHING (: 255 u32))       ; the register of a call that gives nothing back
 
 ;;; Before a branch back to `bci`: a poll, which shows what is wanted there. HotSpot
-;;; saves every register when it stops a thread at one, but does not say where it has the two
-;;; it works with itself, x8 and x9: a reference there it would not find.
+;;; saves every register when it stops a thread at one.
 (defn poll! [(b (ptr Build)) (bci i64)] (-> void)
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
         (mut live) (ArrayList::new [u64] (malloc-allocator))]
     (for [i (range 0 (words b))] (push! (mut live) (get (.live b) (+ (* bci (words b)) i))))
-    (a64/load! (mut code) (: 8 u32) a64/THREAD (.polling-page (.vm b)))
-    (a64/load-w! (mut code) a64/ZR (: 8 u32) 0)
-    (stop! b (Stop :bci bci :kind POLL :clobbers (<< (: 3 u64) 8) :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+    (cpu/poll! (mut code) (.polling-page (.vm b)))
+    (stop! b (Stop :bci bci :kind POLL :clobbers cpu/POLL-WRITES :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
            (slice live) (slice code) [] [])
     (free! (mut code))
     (free! (mut live))))
-
-;;; Every register a call that keeps none may write: x0 to x18, the link register, and the
-;;; floating ones. (The frame register, and x27 and x28, which HotSpot keeps, it does not.)
-(defn all-written [] (-> u64)
-  (| (: 0x7FFFF u64) (| (<< (: 1 u64) 30) (: 0xFFFFFFFF00000000 u64))))
 
 ;;; Unless `ok`, back to the interpreter at `at`, the instruction there not done yet, for
 ;;; `why` (a trap request as HotSpot encodes them): it does what compiled code does not.
@@ -528,11 +647,8 @@
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
         (mut live) (live-at b at)
         vm (.vm b)]
-    (a64/parts! (mut code) (: 8 u32) (& (p/cast u64 why) (: 0xffffffff u64)) 2)
-    (a64/store-w! (mut code) (: 8 u32) a64/THREAD (.pending vm))
-    (a64/address! (mut code) (: 8 u32) (.uncommon vm))
-    (a64/blr! (mut code) (: 8 u32))
-    (stop! b (Stop :bci at :kind TRAP :clobbers (all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+    (cpu/trap! (mut code) (p/cast u64 why) (.pending vm) (.uncommon vm))
+    (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
            (slice live) (slice code) [] [])
     (cir/unreachable! (.f b))
     (free! (mut code))
@@ -545,11 +661,9 @@
 (defn vm-call! [(b (ptr Build)) (at i64) (entry u64) (values (slice u32))] (-> u32)
   (let [(mut code) (ArrayList::new [u8] (malloc-allocator))
         (mut live) (live-at b at)
-        registers [(: 1 u32) 2 3 4]]
-    (a64/address! (mut code) (: 8 u32) (.vm-call (.vm b)))
-    (a64/address! (mut code) (: 9 u32) entry)
-    (a64/blr! (mut code) (: 8 u32))
-    (let [v (stop! b (Stop :bci at :kind TRAP :clobbers (all-written) :sees false :callee 0 :how 0 :result cop/T-I64 :register (: 0 u32))
+        registers [(cpu/vm-argument 0) (cpu/vm-argument 1) (cpu/vm-argument 2) (cpu/vm-argument 3)]]
+    (cpu/call-vm! (mut code) (.vm-call (.vm b)) entry)
+    (let [v (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-I64 :register cpu/RESULT)
                    (slice live) (slice code) values registers)]
       (free! (mut code))
       (free! (mut live))

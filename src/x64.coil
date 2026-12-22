@@ -1,0 +1,297 @@
+;;; The code the client writes itself, on x86-64: what a64.coil has for AArch64, by the same
+;;; names, as HotSpot wants it here (barrierSetNMethod_x86, nativeInst_x86, sharedRuntime_x86_64).
+;;;
+;;; What HotSpot writes over while threads run has to begin at, or have its operand at, a
+;;; multiple of four, and the code around it is of any length: SLACK bytes are left there, and
+;;; once it is known where it all is, `place-call!` and `place-barrier!` put it right.
+(module jvm.x64)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.asm" :as asm)
+
+(const RAX (: 0 u32))
+(const RDX (: 2 u32))
+(const RBX (: 3 u32))
+(const RSP (: 4 u32))
+(const RBP (: 5 u32))
+(const RSI (: 6 u32))
+(const RDI (: 7 u32))
+(const R10 (: 10 u32))           ; these two no Java call passes anything in
+(const R11 (: 11 u32))
+(const THREAD (: 15 u32))        ; as HotSpot has it; r12 is the heap base
+
+(const SLACK 3)
+
+;;; ---- single instructions -----------------------------------------------------------------
+
+(defn byte! [(out (mut (ArrayList u8))) (x u32)] (-> void) (push! (mut out) (cast u8 (& x (: 0xff u32)))))
+(defn bytes! [(out (mut (ArrayList u8))) (all (slice u8))] (-> void) (for [x all] (push! (mut out) x)))
+(defn low! [(out (mut (ArrayList u8))) (x u64) (n i64)] (-> void)
+  (for [k (range 0 n)] (push! (mut out) (cast u8 (& (>> x (cast u64 (* 8 k))) (: 0xff u64))))))
+(defn disp! [(out (mut (ArrayList u8))) (x i64)] (-> void)
+  (when (or (< x -2147483648) (> x 2147483647)) (panic "{} is further than an instruction reaches" x))
+  (low! (mut out) (p/cast u64 x) 4))
+(defn set-disp! [(code (mut (ArrayList u8))) (at i64) (x i64)] (-> void)
+  (when (or (< x -2147483648) (> x 2147483647)) (panic "{} is further than an instruction reaches" x))
+  (for [k (range 0 4)] (set! (mut code) (+ at k) (cast u8 (& (>> (p/cast u64 x) (cast u64 (* 8 k))) (: 0xff u64))))))
+
+;;; The prefix, `w` 8 for 64 bits, of an instruction on register `reg` and register or base `rm`;
+;;; none if it says nothing.
+(defn rex! [(out (mut (ArrayList u8))) (w u32) (reg u32) (rm u32)] (-> void)
+  (let [x (| w (| (<< (>> reg 3) 2) (>> rm 3)))]
+    (when (!= x (: 0 u32)) (byte! (mut out) (| (: 0x40 u32) x)))))
+(defn both! [(out (mut (ArrayList u8))) (reg u32) (rm u32)] (-> void)
+  (byte! (mut out) (| (: 0xC0 u32) (| (<< (& reg 7) 3) (& rm 7)))))
+;;; The word at `base` + `offset`.
+(defn at! [(out (mut (ArrayList u8))) (reg u32) (base u32) (offset i64)] (-> void)
+  (byte! (mut out) (| (: 0x80 u32) (| (<< (& reg 7) 3) (& base 7))))
+  (when (= (& base 7) (: 4 u32)) (byte! (mut out) (: 0x24 u32)))
+  (disp! (mut out) offset))
+
+(defn mov! [(out (mut (ArrayList u8))) (d u32) (s u32)] (-> void)
+  (rex! (mut out) 8 s d) (byte! (mut out) 0x89) (both! (mut out) s d))
+(defn address! [(out (mut (ArrayList u8))) (d u32) (x u64)] (-> void)
+  (rex! (mut out) 8 0 d) (byte! (mut out) (| (: 0xB8 u32) (& d 7))) (low! (mut out) x 8))
+(defn load! [(out (mut (ArrayList u8))) (d u32) (base u32) (offset i64)] (-> void)
+  (rex! (mut out) 8 d base) (byte! (mut out) 0x8B) (at! (mut out) d base offset))
+(defn load-w! [(out (mut (ArrayList u8))) (d u32) (base u32) (offset i64)] (-> void)
+  (rex! (mut out) 0 d base) (byte! (mut out) 0x8B) (at! (mut out) d base offset))
+(defn store! [(out (mut (ArrayList u8))) (s u32) (base u32) (offset i64)] (-> void)
+  (rex! (mut out) 8 s base) (byte! (mut out) 0x89) (at! (mut out) s base offset))
+(defn zero! [(out (mut (ArrayList u8))) (base u32) (offset i64)] (-> void)
+  (rex! (mut out) 8 0 base) (byte! (mut out) 0xC7) (at! (mut out) 0 base offset) (low! (mut out) 0 4))
+(defn push-r! [(out (mut (ArrayList u8))) (r u32)] (-> void) (rex! (mut out) 0 0 r) (byte! (mut out) (| (: 0x50 u32) (& r 7))))
+(defn pop-r! [(out (mut (ArrayList u8))) (r u32)] (-> void) (rex! (mut out) 0 0 r) (byte! (mut out) (| (: 0x58 u32) (& r 7))))
+(defn call-r! [(out (mut (ArrayList u8))) (r u32)] (-> void) (rex! (mut out) 0 0 r) (byte! (mut out) 0xFF) (both! (mut out) 2 r))
+(defn jump-r! [(out (mut (ArrayList u8))) (r u32)] (-> void) (rex! (mut out) 0 0 r) (byte! (mut out) 0xFF) (both! (mut out) 4 r))
+
+;;; Nothing, `n` bytes of it, in as few instructions as there are.
+(defn nothing! [(out (mut (ArrayList u8))) (n i64)] (-> void)
+  (cond (<= n 0) (do)
+        (= n 1) (bytes! (mut out) [(: 0x90 u8)])
+        (= n 2) (bytes! (mut out) [(: 0x66 u8) 0x90])
+        (= n 3) (bytes! (mut out) [(: 0x0F u8) 0x1F 0x00])
+        (= n 4) (bytes! (mut out) [(: 0x0F u8) 0x1F 0x40 0x00])
+        (= n 5) (bytes! (mut out) [(: 0x0F u8) 0x1F 0x44 0x00 0x00])
+        (= n 6) (bytes! (mut out) [(: 0x66 u8) 0x0F 0x1F 0x44 0x00 0x00])
+        (= n 7) (bytes! (mut out) [(: 0x0F u8) 0x1F 0x80 0x00 0x00 0x00 0x00])
+        (= n 8) (bytes! (mut out) [(: 0x0F u8) 0x1F 0x84 0x00 0x00 0x00 0x00 0x00])
+        :else (do (bytes! (mut out) [(: 0x66 u8) 0x0F 0x1F 0x84 0x00 0x00 0x00 0x00 0x00])
+                  (nothing! (mut out) (- n 9)))))
+(defn align! [(out (mut (ArrayList u8))) (n i64)] (-> void) (nothing! (mut out) (% (- n (% (len out) n)) n)))
+
+;;; Jump to `to`, with r10; so many bytes.
+(const GO 13)
+(defn go! [(out (mut (ArrayList u8))) (to u64)] (-> void)
+  (address! (mut out) R10 to)
+  (jump-r! (mut out) R10))
+
+;;; `made` over what is at `at`.
+(defn over! [(code (mut (ArrayList u8))) (at i64) (made (slice u8))] (-> void)
+  (for [k (range 0 (len made))] (set! (mut code) (+ at k) (get made k))))
+
+;;; ---- what every machine offers -----------------------------------------------------------
+
+;;; (As a64.coil has it.) C's integer arguments are in rdi rsi rdx rcx r8 r9.
+(const RESERVED (| (<< 1 12) (<< 1 15)))
+(const RESULT (: 0 u32))
+(const FLOATS (: 32 u32))
+(const INTS 6)
+(defn c-argument [(i i64)] (-> u32) (cond (= i 0) 7 (= i 1) 6 (= i 2) 2 (= i 3) 1 (= i 4) 8 (= i 5) 9 :else (panic "C has no register for argument {}" i)))
+(defn argument [(i i64)] (-> u32) (c-argument (% (+ i 1) 6)))
+(const LAST (: 7 u32))
+(defn vm-argument [(i i64)] (-> u32) (c-argument (+ i 1)))
+
+;;; What a function of C's may write: rax rcx rdx rsi rdi r8 to r11, and the floating ones.
+(defn all-written [] (-> u64) (| (: 0x0FC7 u64) (: 0x0000FFFF00000000 u64)))
+;;; What a Java method may: all but rsp, rbp (which it restores), r12 and r15.
+(defn all-lost [] (-> u64) (| (: 0x6FCF u64) (: 0x0000FFFF00000000 u64)))
+
+;;; AMD64.java: rax..r15 as they are encoded, then xmm0 on.
+(defn jvmci-register [(r i64)] (-> i64)
+  (cond (< r 16) r
+        (and (>= r 32) (< r 48)) (- r 16)
+        :else (panic "a value is in register {}, which HotSpot does not save at a poll" r)))
+
+(defn record-row? [(r i64) (d i64)] (-> bool) (and (= r 5) (= d -16)))
+(const RECORD-ROWS 1)
+
+;;; HotSpot knows the instruction that faults by its shape: a test of eax. It writes r10.
+(const POLL-FAULTS 3)
+(const POLL-WRITES (: 0x400 u64))
+(defn poll! [(out (mut (ArrayList u8))) (page i64)] (-> void)
+  (load! (mut out) R10 THREAD page)
+  (bytes! (mut out) [(: 0x41 u8) 0x85 0x02]))                      ; test eax, [r10]
+
+(defn trap! [(out (mut (ArrayList u8))) (why u64) (pending i64) (uncommon u64)] (-> void)
+  (rex! (mut out) 0 0 THREAD) (byte! (mut out) 0xC7) (at! (mut out) 0 THREAD pending) (low! (mut out) why 4)
+  (address! (mut out) R10 uncommon)
+  (call-r! (mut out) R10))
+
+(defn call-vm! [(out (mut (ArrayList u8))) (stub u64) (entry u64)] (-> void)
+  (address! (mut out) R10 stub)
+  (address! (mut out) R11 entry)
+  (call-r! (mut out) R10))
+
+;;; The class goes in rax; the method, where that is known, in rbx.
+(const CALL 5)
+(const AFTER 8)
+(const LITERAL 10)
+(defn java-call! [(out (mut (ArrayList u8))) (by-class bool) (klass u64)] (-> void)
+  (when by-class (address! (mut out) RAX klass))
+  (byte! (mut out) 0xE8)
+  (low! (mut out) 0 4)
+  (nothing! (mut out) AFTER)                                        ; with room for where the map is
+  (nothing! (mut out) SLACK))
+(defn known-call! [(out (mut (ArrayList u8))) (method u64) (entry i64)] (-> void)
+  (address! (mut out) RBX method)
+  (load! (mut out) RAX RBX entry)
+  (call-r! (mut out) RAX)
+  (nothing! (mut out) AFTER))
+
+(defstruct Placed [(call i64) (cache i64)])
+(defn place-call! [(code (mut (ArrayList u8))) (end i64) (by-class bool) (known bool)] (-> Placed)
+  (if known
+      (Placed :call (- end (+ AFTER 2)) :cache end)
+      (let [from (- end (+ CALL (+ AFTER SLACK)))
+            ; Where it goes to, a byte on, is written while others run it.
+            before (% (- 4 (% (+ from 1) 4)) 4)
+            (mut made) (ArrayList::new [u8] (malloc-allocator))]
+        (nothing! (mut made) before)
+        (byte! (mut made) 0xE8)
+        (low! (mut made) 0 4)
+        (nothing! (mut made) AFTER)
+        (nothing! (mut made) (- SLACK before))
+        (over! (mut code) from (slice made))
+        (free! (mut made))
+        (Placed :call (+ from before) :cache (- from LITERAL)))))
+
+;;; Compares the guard, which is in the instruction, with the thread's.
+(const BARRIER-WRITES (: 0x400 u64))
+(const BARRIER-LOADS false)
+(defn barrier! [(out (mut (ArrayList u8))) (disarmed i64) (stub u64)] (-> void)
+  (when (> disarmed 127) (panic "the thread's guard is {} on, further than HotSpot looks for it" disarmed))
+  (bytes! (mut out) [(: 0x41 u8) 0x81 0x7F])                       ; cmp dword [r15 + disarmed], 0
+  (byte! (mut out) (cast u32 disarmed))
+  (low! (mut out) 0 4)
+  (byte! (mut out) 0x74)                                            ; je, over the call
+  (byte! (mut out) (cast u32 GO))
+  (address! (mut out) R10 stub)
+  (call-r! (mut out) R10)
+  (nothing! (mut out) SLACK))
+(defn place-barrier! [(code (mut (ArrayList u8))) (at i64)] (-> i64)
+  (let [n (+ 10 GO)
+        before (% (- 4 (% at 4)) 4)
+        (mut made) (ArrayList::new [u8] (malloc-allocator))]
+    (nothing! (mut made) before)
+    (for [k (range 0 n)] (push! (mut made) (get code (+ at k))))
+    (nothing! (mut made) (- SLACK before))
+    (over! (mut code) at (slice made))
+    (free! (mut made))
+    (+ at before)))
+
+;;; The receiver is in rsi, the class wanted in rax.
+(defn verify! [(code (mut (ArrayList u8))) (offset i64) (shift i64) (base i64) (miss u64)] (-> void)
+  (if (< shift 0)
+      (load! (mut code) R10 RSI offset)
+      (do (load-w! (mut code) R10 RSI offset)
+          (when (!= shift 0)
+            (rex! (mut code) 8 0 R10) (byte! (mut code) 0xC1) (both! (mut code) 4 R10) (byte! (mut code) (cast u32 shift)))
+          (when (!= base 0)
+            (address! (mut code) R11 (p/cast u64 base))
+            (rex! (mut code) 8 R11 R10) (byte! (mut code) 0x01) (both! (mut code) R11 R10))))
+  (rex! (mut code) 8 R10 RAX) (byte! (mut code) 0x39) (both! (mut code) R10 RAX)
+  ; Over what is there to have the entry where it is wanted, too.
+  (let [end (+ (len code) (+ 2 GO))
+        rest (% (- 48 (% end 32)) 32)]
+    (byte! (mut code) 0x74)
+    (byte! (mut code) (cast u32 (+ GO rest)))
+    (go! (mut code) miss)
+    (nothing! (mut code) rest)))
+
+;;; A jump is five bytes, and is written over the entry at once: the bang is one instruction of
+;;; seven. The entry is 16 bytes into 32, so that the body begins at a multiple of that.
+(defn front! [(code (mut (ArrayList u8))) (bang i64)] (-> void)
+  (when (!= (% (len code) 32) 16) (panic "the verified entry is at {}" (len code)))
+  (byte! (mut code) 0x89) (at! (mut code) RAX RSP (- 0 bang))       ; mov [rsp - bang], eax
+  (align! (mut code) 32))
+(defn before-front! [(code (mut (ArrayList u8)))] (-> void) (nothing! (mut code) 16))
+
+;;; The exception is in rax, where it is from in rdx.
+(defn thrown! [(code (mut (ArrayList u8))) (pc i64) (exception i64) (to u64)] (-> void)
+  (store! (mut code) RDX THREAD pc)
+  (store! (mut code) RAX THREAD exception)
+  (go! (mut code) to))
+(defn leave-method! [(code (mut (ArrayList u8))) (frame i64) (to u64)] (-> void)
+  (rex! (mut code) 8 RSP RSP) (byte! (mut code) 0x8D) (at! (mut code) RSP RSP (- frame 16))
+  (pop-r! (mut code) RBP)
+  (go! (mut code) to))
+;;; As if called from here.
+(defn taken-away! [(code (mut (ArrayList u8))) (to u64)] (-> void)
+  (bytes! (mut code) [(: 0x4C u8) 0x8D 0x15 0xF9 0xFF 0xFF 0xFF])  ; lea r10, [this]
+  (push-r! (mut code) R10)
+  (go! (mut code) to))
+
+(def JUMP [(: 0xE9 u8) 0x00 0x00 0x00 0x00])
+(defn aim-jump! [(code (mut (ArrayList u8))) (from i64) (to i64)] (-> void) (aim! (mut code) (+ from 1) to))
+;;; What is `at` says how far on from its own end `to` is.
+(defn aim! [(code (mut (ArrayList u8))) (at i64) (to i64)] (-> void) (set-disp! (mut code) at (- to (+ at 4))))
+(const BY-NAME asm/R-PLT32)
+
+;;; One instruction as it is, which HotSpot looks at from its beginning: a load, an address or an
+;;; operation on a register, of 64 bits or of the 32 that are all that is wanted of a reference.
+;;; Without a prefix, what is before it may look like one; HotSpot finds the same operand then.
+(defn near! [(code (mut (ArrayList u8))) (at i64) (kind i64)] (-> i64)
+  (when (!= kind asm/R-PCREL32) (panic "a word of the data section is found by a relocation of kind {}" kind))
+  (let [prefix (get code (- at 3))
+        op (cast i64 (get code (- at 2)))
+        (mut known) false]
+    (for [x [0x8B 0x8D 0x03 0x2B 0x39 0x3B 0x85]] (when (= x op) (set! known true)))
+    (when (or (not known) (!= (& (get code (- at 1)) (: 0xC7 u8)) (: 0x05 u8)))
+      (panic "a word of the data section is used by instruction {:x} {:x} {:x}, which is none that is known" prefix op (get code (- at 1))))
+    (if (= (& prefix (: 0xF0 u8)) (: 0x40 u8)) (- at 3) (- at 2))))
+
+(defstruct Anchor [(sp i64) (fp i64) (pc i64) (result i64) (pending i64)])
+
+;;; Exception rax out of a method whose frame is gone, to where the word on the stack says: the
+;;; VM says what is there for it, and is given the exception in rax and that place in rdx.
+(defn unwind! [(out (mut (ArrayList u8))) (entry u64)] (-> void)
+  (push-r! (mut out) RAX)
+  (mov! (mut out) RDI THREAD)
+  (load! (mut out) RSI RSP 8)
+  (address! (mut out) R10 entry)
+  (call-r! (mut out) R10)
+  (mov! (mut out) R10 RAX)
+  (pop-r! (mut out) RAX)
+  (pop-r! (mut out) RDX)
+  (jump-r! (mut out) R10))
+
+;;; A call of r11, which takes the thread and rsi on, may stop the thread and move objects,
+;;; and leaves an object in the thread: that in rax. An exception it leaves instead goes
+;;; out of here as out of a method. Where the call returns to.
+(defn vm-call! [(out (mut (ArrayList u8))) (t Anchor) (entry u64)] (-> i64)
+  (push-r! (mut out) RBP)
+  (mov! (mut out) RBP RSP)
+  (store! (mut out) RBP THREAD (.fp t))
+  (let [at (len out)]
+    (bytes! (mut out) [(: 0x4C u8) 0x8D 0x15 0 0 0 0])             ; lea r10, [where it returns to]
+    (store! (mut out) R10 THREAD (.pc t))
+    (store! (mut out) RSP THREAD (.sp t))
+    (mov! (mut out) RDI THREAD)
+    (call-r! (mut out) R11)
+    (let [returns (len out)]
+      (aim! (mut out) (+ at 3) returns)
+      (zero! (mut out) THREAD (.sp t))
+      (zero! (mut out) THREAD (.fp t))
+      (zero! (mut out) THREAD (.pc t))
+      (load! (mut out) RAX THREAD (.result t))
+      (zero! (mut out) THREAD (.result t))
+      (load! (mut out) R10 THREAD (.pending t))
+      (pop-r! (mut out) RBP)
+      (rex! (mut out) 8 R10 R10) (byte! (mut out) 0x85) (both! (mut out) R10 R10)
+      (bytes! (mut out) [(: 0x75 u8) 0x01 0xC3])                   ; jne, over a return
+      (zero! (mut out) THREAD (.pending t))
+      (mov! (mut out) RAX R10)
+      (unwind! (mut out) entry)
+      returns)))

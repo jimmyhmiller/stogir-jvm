@@ -11,6 +11,7 @@ import jdk.vm.ci.code.DebugInfo;
 import jdk.vm.ci.code.Location;
 import jdk.vm.ci.code.Register;
 import jdk.vm.ci.code.StackLockValue;
+import jdk.vm.ci.code.VirtualObject;
 import jdk.vm.ci.code.StackSlot;
 import jdk.vm.ci.code.site.Call;
 import jdk.vm.ci.code.site.ConstantReference;
@@ -148,7 +149,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -281,19 +282,54 @@ public final class Glue extends JVMCIServiceLocator {
                     r.recordTo(assumptions);
                     return handle(r.getResult());
                 }
-                // Of the receivers at a call (b >> 3) in a, seen by the interpreter: how many
-                // classes it has; how many of a thousand were of others; the first class and the
-                // second, -1 if there is none; how many of a thousand were of the first.
+                // The same if the receiver is of class b or one that extends it.
+                case ONLY_OF: {
+                    HotSpotResolvedObjectType t = (HotSpotResolvedObjectType) handles.get((int) b);
+                    if (t.isArray() || t.isInterface() || !t.isLinked()) return -1;
+                    ResolvedJavaMethod m = t.resolveMethod(method(a), method(a).getDeclaringClass());
+                    if (m == null || m.isStatic()) return -1;
+                    if (m.canBeStaticallyBound()) return m.isAbstract() ? -1 : handle(m);
+                    Assumptions.AssumptionResult<ResolvedJavaMethod> r = t.findUniqueConcreteMethod(m);
+                    if (r == null || !r.canRecordTo(assumptions)) return -1;
+                    r.recordTo(assumptions);
+                    return handle(r.getResult());
+                }
+                // The class any object is of that field a holds (b -2), that method a returns (-1),
+                // or that it takes as argument b, the receiver first if it has one: that or one that
+                // extends it. -1 if that says nothing. What is declared to be of an interface may be
+                // of any class: nobody checks.
+                case DECLARED: {
+                    if (b == -2) {
+                        HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) handles.get((int) a);
+                        return f.getType() instanceof ResolvedJavaType ? bound((ResolvedJavaType) f.getType()) : -1;
+                    }
+                    HotSpotResolvedJavaMethod m = method(a);
+                    if (form(m)) return -1;
+                    if (b >= 0 && !m.isStatic()) {
+                        if (b == 0) return bound(m.getDeclaringClass());
+                        b--;
+                    }
+                    jdk.vm.ci.meta.JavaType t = b < 0 ? m.getSignature().getReturnType(m.getDeclaringClass()) : m.getSignature().getParameterType((int) b, m.getDeclaringClass());
+                    return t instanceof ResolvedJavaType ? bound((ResolvedJavaType) t) : -1;
+                }
+                // The same of what an array of class a holds.
+                case ELEMENT: {
+                    ResolvedJavaType t = ((ResolvedJavaType) handles.get((int) a)).getComponentType();
+                    return t == null ? -1 : bound(t);
+                }
+                // Of the receivers at a call (b >> 8) in a, seen by the interpreter: how many
+                // classes it has (0); how many of a thousand were of others (1); the kth class by how
+                // many were of it (2 k + 2), -1 if there is none; how many of a thousand those were.
                 case RECEIVER: {
-                    JavaTypeProfile p = method(a).getProfilingInfo().getTypeProfile((int) (b >> 3));
+                    JavaTypeProfile p = method(a).getProfilingInfo().getTypeProfile((int) (b >> 8));
                     JavaTypeProfile.ProfiledType[] types = p == null ? new JavaTypeProfile.ProfiledType[0] : p.getTypes();
-                    switch ((int) (b & 7)) {
+                    int k = (int) (b & 255) / 2 - 1;
+                    switch ((int) (b & 255)) {
                         case 0: return types.length;
                         case 1: return p == null ? 1000 : (long) Math.ceil(p.getNotRecordedProbability() * 1000);
-                        case 2: return types.length > 0 ? handle(types[0].getType()) : -1;
-                        case 3: return types.length > 1 ? handle(types[1].getType()) : -1;
-                        case 4: return types.length > 0 ? (long) (types[0].getProbability() * 1000) : 0;
-                        default: throw new IllegalArgumentException("no fact " + (b & 7) + " of a receiver");
+                        default:
+                            if (k >= types.length) return (b & 1) == 0 ? -1 : 0;
+                            return (b & 1) == 0 ? handle(types[k].getType()) : (long) (types[k].getProbability() * 1000);
                     }
                 }
                 // What a call of a does if the receiver is of just class b, or -1.
@@ -339,7 +375,16 @@ public final class Glue extends JVMCIServiceLocator {
                         case 2: return t.superCheckOffset();
                         // Whether nothing extends it.
                         case 3: return t.isLeaf() ? 1 : 0;
-                        default: throw new IllegalArgumentException("no fact " + b + " of a type");
+                        // How many fields one has, if it may be kept apart from the heap for as long as
+                        // nothing else sees it; else -1. The VM itself knows threads and references.
+                        case 4: return t.hasFinalizer() || known(Thread.class).isAssignableFrom(t) || known(java.lang.ref.Reference.class).isAssignableFrom(t)
+                            || known(ClassLoader.class).isAssignableFrom(t) ? -1 : t.getInstanceFields(true).length;
+                        // Of each where it is, and its kind.
+                        default: {
+                            if (b < 8) throw new IllegalArgumentException("no fact " + b + " of a type");
+                            HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) t.getInstanceFields(true)[(int) (b - 8) / 2];
+                            return (b & 1) == 0 ? f.getOffset() : f.getJavaKind().ordinal();
+                        }
                     }
                 }
                 // The type of an array of a; of a primitive kind a.
@@ -380,6 +425,26 @@ public final class Glue extends JVMCIServiceLocator {
                     ResolvedJavaMethod m = a == 1 ? access.resolveInvokeBasicTarget(c, true) : access.resolveLinkToTarget(c);
                     return m == null ? -1 : handle(m);
                 }
+                // The method handle that a, a method handle, is but a counter around, until it was
+                // called often enough to be worth inlining (MethodHandleImpl.CountingWrapper), or a.
+                case WITHIN: {
+                    JavaConstant c = (JavaConstant) handles.get((int) a);
+                    for (;;) {
+                        ResolvedJavaType t = runtime.getHostJVMCIBackend().getMetaAccess().lookupJavaType(c);
+                        if (t == null || !t.getName().equals("Ljava/lang/invoke/MethodHandleImpl$CountingWrapper;")) break;
+                        JavaConstant in = null;
+                        for (jdk.vm.ci.meta.ResolvedJavaField f : t.getInstanceFields(false))
+                            if (f.getName().equals("target")) in = reflection().readFieldValue(f, c);
+                        if (in == null || in.isNull()) throw new IllegalStateException("a CountingWrapper without a target");
+                        c = in;
+                    }
+                    return c.equals(handles.get((int) a)) ? a : handle(c);
+                }
+                // Where HotSpot has method a, for code that is gone if the method is.
+                case CODE_METHOD: {
+                    named.add((HotSpotResolvedObjectType) method(a).getDeclaringClass());
+                    return placeOf(method(a));
+                }
                 // The class of the object a.
                 case TYPE_OF: return handle(runtime.getHostJVMCIBackend().getMetaAccess().lookupJavaType((JavaConstant) handles.get((int) a)));
                 // The class that the object a, a java.lang.Class, is, if it has objects, or -1.
@@ -397,6 +462,29 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 default: throw new IllegalArgumentException("no question " + what);
             }
+        }
+
+        private static final java.lang.reflect.Method POINTER;
+        static {
+            try {
+                POINTER = Class.forName("jdk.vm.ci.hotspot.HotSpotResolvedJavaMethodImpl").getDeclaredMethod("getMethodPointer");
+                POINTER.setAccessible(true);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+        static long placeOf(HotSpotResolvedJavaMethod m) {
+            try {
+                return (long) POINTER.invoke(m);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        ResolvedJavaType known(Class<?> c) { return runtime.getHostJVMCIBackend().getMetaAccess().lookupJavaType(c); }
+
+        long bound(ResolvedJavaType t) {
+            return !(t instanceof HotSpotResolvedObjectType) || t.isJavaLangObject() || t.getElementalType().isInterface() ? -1 : handle(t);
         }
 
         ConstantReflectionProvider reflection() { return runtime.getHostJVMCIBackend().getConstantReflection(); }
@@ -609,6 +697,13 @@ public final class Glue extends JVMCIServiceLocator {
         // A frame state: frames from the outermost, each its method, bci, locals and stack;
         // then the references, each where it is (as a slot's place is) and its size.
         DebugInfo debugInfo() {
+            // Objects that nobody made yet: HotSpot does if it goes on from here.
+            unmade = new VirtualObject[(int) next()];
+            int[] parts = new int[unmade.length];
+            for (int i = 0; i < unmade.length; i++) {
+                unmade[i] = VirtualObject.get((ResolvedJavaType) handles.get((int) next()), i);
+                parts[i] = (int) next();
+            }
             int frames = (int) next();
             BytecodeFrame frame = null;
             for (int f = 0; f < frames; f++) {
@@ -631,6 +726,15 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 frame = new BytecodeFrame(frame, m, bci, false, during, all, kinds, locals, stack, held);
             }
+            for (int i = 0; i < unmade.length; i++) {
+                JavaKind[] kinds = new JavaKind[parts[i]];
+                JavaValue[] values = new JavaValue[parts[i]];
+                for (int k = 0; k < kinds.length; k++) {
+                    kinds[k] = JavaKind.values()[(int) next()];
+                    values[k] = value(kinds[k]);
+                }
+                unmade[i].setValues(values, kinds);
+            }
             int refs = (int) next();
             Location[] objects = new Location[refs];
             int[] sizes = new int[refs];
@@ -642,7 +746,7 @@ public final class Glue extends JVMCIServiceLocator {
                     : Location.stack((int) x);
                 sizes[i] = (int) next();
             }
-            DebugInfo info = new DebugInfo(frame);
+            DebugInfo info = unmade.length == 0 ? new DebugInfo(frame) : new DebugInfo(frame, unmade);
             // Vectors may be held where a thread is stopped: told that registers are of 16 bytes,
             // HotSpot saves the whole of them there, and not only the halves that are doubles.
             info.setReferenceMap(new HotSpotReferenceMap(objects, new Location[refs], sizes, 16));
@@ -651,11 +755,14 @@ public final class Glue extends JVMCIServiceLocator {
 
         // Where a value is: 0 nowhere, 1 a constant, 2 a register (JVMCI's number), 3 a stack
         // slot, so many bytes above sp.
+        // 4 the one of those that nobody made yet.
+        VirtualObject[] unmade;
         JavaValue value(JavaKind kind) {
             int where = (int) next();
             long x = next();
             switch (where) {
                 case 0: return Value.ILLEGAL;
+                case 4: return unmade[(int) x];
                 case 1: return constant(kind, x);
                 case 2: return runtime.getHostJVMCIBackend().getTarget().arch.getRegisters().get((int) x).asValue(kindOf(kind));
                 case 3: return StackSlot.get(kindOf(kind), (int) x, false);
