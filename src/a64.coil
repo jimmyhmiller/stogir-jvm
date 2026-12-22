@@ -7,6 +7,8 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
 
 (const SP (: 31 u32))
 (const ZR (: 31 u32))
@@ -337,3 +339,14 @@
   (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
     (unwind! (mut out) entry)
     (let [n (/ (len out) 4)] (free! (mut out)) n)))
+
+;;; ---- bytes and chars, sixteen at a time --------------------------------------------------
+;;; The first eight bytes of `v` as chars, or the last (ushll by nothing).
+(defn widen! [(f (ptr cir/Func)) (v u32) (last bool)] (-> u32)
+  (cir/op1! f cop/OP-SIMD1 cop/T-V128 v (if last 0x6F08A400 0x2F08A400) 0))
+;;; The chars of `a`, then those of `b`, as bytes, if they are such (uzp1).
+(defn narrow! [(f (ptr cir/Func)) (a u32) (b u32)] (-> u32)
+  (cir/op2! f cop/OP-SIMD2 cop/T-V128 a b 0x4E001800 0))
+;;; What is 0 if they are (uzp2).
+(defn uppers! [(f (ptr cir/Func)) (a u32) (b u32)] (-> u32)
+  (cir/op2! f cop/OP-SIMD2 cop/T-V128 a b 0x4E005800 0))

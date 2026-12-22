@@ -8,6 +8,8 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "jvm.ask" :as ask)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "jvm.a64" :as cpu) (import "jvm.x64" :as cpu))
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
@@ -542,51 +544,90 @@
         cannot (cir/new-block! f)
         n (wide! b (arg s 4))
         src (wide! b (arg s 1))
-        dst (wide! b (arg s 3))
-        i (cir/new-var! f cop/T-I64)]
+        dst (wide! b (arg s 3))]
     (need! b (icmp! b cir/P-SGE n (long! b 0)) slow)
     (there! b (arg s 0) src n (if (= kind BYTES) 1 0) slow)
     (there! b (arg s 2) dst n 0 slow)
     (let [from (nth! b (elements! b (arg s 0) kind (cir/none)) src 1)
           to (nth! b (elements! b (arg s 2) BYTES (cir/none)) dst 0)]
-      (cir/def-var! f i (long! b 0))
-      (for [step [4 1]]
-        (let [l (strides! b i n step true)
-              w (read! b (nth! b from (.i l) 1) (* step 2))]
-          (need! b (icmp! b cir/P-EQ (masked! b w (if (= step 4) UPPER 0xff00)) (long! b 0)) cannot)
-          (let [two (if (= step 4) (masked! b (both! b cop/OP-OR w (right! b w 8)) PAIRS) w)
-                all (if (= step 4) (both! b cop/OP-OR two (right! b two 16)) two)]
-            (cir/store-mem! f (nth! b to (.i l) 0) all 0 step))
-          (stride! b l)
-          (enter! f (.rest l))))
+      (in-groups! b n (Moved :narrow true :from from :to to :cannot cannot))
       (meet! b (mut m) result (arg s 4)))
     (enter! f cannot)
     (meet! b (mut m) result (int! b 0))
     (call! b s h slow (mut m) result)))
 
 (defn inflate! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (kind i64) (m (mut Joining)) (result u32)] (-> void)
-  (let [f (.f b)
-        slow (cold! b)
+  (let [slow (cold! b)
         n (wide! b (arg s 4))
         src (wide! b (arg s 1))
-        dst (wide! b (arg s 3))
-        i (cir/new-var! f cop/T-I64)]
+        dst (wide! b (arg s 3))]
     (need! b (icmp! b cir/P-SGE n (long! b 0)) slow)
     (there! b (arg s 0) src n 0 slow)
     (there! b (arg s 2) dst n (if (= kind BYTES) 1 0) slow)
     (let [from (nth! b (elements! b (arg s 0) BYTES (cir/none)) src 0)
           to (nth! b (elements! b (arg s 2) kind (cir/none)) dst 1)]
-      (cir/def-var! f i (long! b 0))
-      (for [step [4 1]]
-        (let [l (strides! b i n step true)
-              w (read! b (nth! b from (.i l) 0) step)
-              two (if (= step 4) (masked! b (both! b cop/OP-OR w (left! b w 16)) PAIRS) w)
-              all (if (= step 4) (masked! b (both! b cop/OP-OR two (left! b two 8)) LOWER) two)]
-          (cir/store-mem! f (nth! b to (.i l) 1) all 0 (* step 2))
-          (stride! b l)
-          (enter! f (.rest l))))
+      (in-groups! b n (Moved :narrow false :from from :to to :cannot (cir/none)))
       (meet! b (mut m) result (cir/none)))
     (call! b s h slow (mut m) result)))
+
+;;; Chars made bytes, or bytes chars, from one place to another. A char that is no byte goes to
+;;; `cannot`.
+(defstruct Moved [(narrow bool) (from u32) (to u32) (cannot u32)])
+
+;;; `n` of them: sixteen at a time if there are as many, or else four, and the last so many
+;;; again, whether or not some of those were done before; of fewer than four, each.
+(defn in-groups! [(b (ptr Build)) (n u32) (x Moved)] (-> void)
+  (let [f (.f b)
+        i (cir/new-var! f cop/T-I64)
+        done (cir/new-block! f)]
+    (cir/def-var! f i (long! b 0))
+    (for [step [16 4 1]]
+      (let [fewer (cir/new-block! f) some (cir/new-block! f)]
+        (cir/condbr! f (icmp! b cir/P-SGE n (long! b (if (= step 1) 0 step))) some fewer)
+        (enter! f some)
+        (let [l (strides! b i n step (= step 1))]
+          (move! b x (.i l) step)
+          (stride! b l)
+          (enter! f (.rest l)))
+        (when (> step 1) (move! b x (both! b cop/OP-SUB n (long! b step)) step))
+        (cir/br! f done)
+        (enter! f fewer)))
+    (cir/unreachable! f)
+    (enter! f done)))
+
+(defn move! [(b (ptr Build)) (x Moved) (i u32) (step i64)] (-> void)
+  (let [from (nth! b (.from x) i (if (.narrow x) 1 0))
+        to (nth! b (.to x) i (if (.narrow x) 0 1))]
+    (cond (= step 16) (if (.narrow x) (sixteen-bytes! b from to (.cannot x)) (sixteen-chars! b from to))
+          (.narrow x) (few-bytes! b from to step (.cannot x))
+          :else (few-chars! b from to step))))
+
+(defn vector! [(b (ptr Build)) (p u32) (at i64)] (-> u32) (cir/load-mem! (.f b) cop/T-V128 p at 16 false))
+(defn sixteen-bytes! [(b (ptr Build)) (from u32) (to u32) (cannot u32)] (-> void)
+  (let [f (.f b)
+        first (vector! b from 0)
+        second (vector! b from 16)
+        upper (cpu/uppers! f first second)
+        any (both! b cop/OP-OR (cir/op1! f cop/OP-VLOW64 cop/T-I64 upper 0 0) (cir/op1! f cop/OP-VHIGH64 cop/T-I64 upper 0 0))]
+    (need! b (icmp! b cir/P-EQ any (long! b 0)) cannot)
+    (do (cir/store-mem! f to (cpu/narrow! f first second) 0 16) (do))))
+(defn sixteen-chars! [(b (ptr Build)) (from u32) (to u32)] (-> void)
+  (let [f (.f b) v (vector! b from 0)]
+    (do (cir/store-mem! f to (cpu/widen! f v false) 0 16)
+        (cir/store-mem! f to (cpu/widen! f v true) 16 16)
+        (do))))
+;;; Four in a word, or one.
+(defn few-bytes! [(b (ptr Build)) (from u32) (to u32) (step i64) (cannot u32)] (-> void)
+  (let [w (read! b from (* step 2))]
+    (need! b (icmp! b cir/P-EQ (masked! b w (if (= step 4) UPPER 0xff00)) (long! b 0)) cannot)
+    (let [two (if (= step 4) (masked! b (both! b cop/OP-OR w (right! b w 8)) PAIRS) w)
+          all (if (= step 4) (both! b cop/OP-OR two (right! b two 16)) two)]
+      (do (cir/store-mem! (.f b) to all 0 step) (do)))))
+(defn few-chars! [(b (ptr Build)) (from u32) (to u32) (step i64)] (-> void)
+  (let [w (read! b from step)
+        two (if (= step 4) (masked! b (both! b cop/OP-OR w (left! b w 16)) PAIRS) w)
+        all (if (= step 4) (masked! b (both! b cop/OP-OR two (left! b two 8)) LOWER) two)]
+    (do (cir/store-mem! (.f b) to all 0 (* step 2)) (do))))
 
 ;;; `size` is how many bytes an element has.
 (defn compare! [(b (ptr Build)) (s (ptr calls/Site)) (size i64) (m (mut Joining)) (result u32)] (-> void)

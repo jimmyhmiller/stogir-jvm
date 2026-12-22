@@ -9,6 +9,8 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
 
 (const RAX (: 0 u32))
 (const RDX (: 2 u32))
@@ -329,3 +331,16 @@
       (mov! (mut out) RAX R10)
       (unwind! (mut out) entry)
       returns)))
+
+;;; ---- bytes and chars, sixteen at a time --------------------------------------------------
+;;; The first eight bytes of `v` as chars, or the last (punpcklbw and punpckhbw with zeros).
+(defn widen! [(f (ptr cir/Func)) (v u32) (last bool)] (-> u32)
+  (cir/op2! f cop/OP-SIMD2 cop/T-V128 v (cir/op2! f cop/OP-VXOR cop/T-V128 v v 0 0) (if last 0x168 0x160) 0))
+;;; The chars of `a`, then those of `b`, as bytes, if they are such (packuswb).
+(defn narrow! [(f (ptr cir/Func)) (a u32) (b u32)] (-> u32)
+  (cir/op2! f cop/OP-SIMD2 cop/T-V128 a b 0x167 0))
+;;; What is 0 if they are (psrlw by 8 of either's bits: x64.isa and simd.pass, `by-count`, have
+;;; how that is a number).
+(defn uppers! [(f (ptr cir/Func)) (a u32) (b u32)] (-> u32)
+  (cir/op1! f cop/OP-SIMD1 cop/T-V128 (cir/op2! f cop/OP-VOR cop/T-V128 a b 0 0)
+            (| (| 0x171 (<< 1 12)) (| (<< 8 13) (| (<< 2 22) (<< 1 25)))) 0))
