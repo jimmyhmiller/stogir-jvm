@@ -56,6 +56,7 @@
 (const COMPARE 38)   ; two arrays of bytes by the first of their elements that differ, or their lengths
 (const FIND 39)      ; where a char is in some of an array of bytes; elements of `op`, as COMPARE
 (const MAKE-RAW 40)  ; an array of a class given as an object, of whatever was in memory
+(const UPDATE 42)    ; a number in memory put together with another, all at once (`imm` as CIR numbers how)
 (const HASH-ALL 41)  ; what some elements of an array hash to together, each time 31 times that and the next
 (const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
 
@@ -138,6 +139,9 @@
     (known! (mut t) a "java/lang/Float" ".valueOf(F)Ljava/lang/Float;" BOXED 0 0)
     (known! (mut t) a "java/lang/Double" ".valueOf(D)Ljava/lang/Double;" BOXED 0 0)
     (known! (mut t) a "java/lang/reflect/Array" ".newArray(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-ARRAY 0 0)
+    (for [w [(Way-of :name "Add" :how 0) (Way-of :name "BitwiseAnd" :how 2) (Way-of :name "BitwiseOr" :how 3) (Way-of :name "BitwiseXor" :how 4) (Way-of :name "Set" :how 5)]]
+      (known! (mut t) a "jdk/internal/misc/Unsafe" (format (malloc-allocator) ".getAnd{}Int(Ljava/lang/Object;JI)I" (.name w)) UPDATE bc/INT (.how w))
+      (known! (mut t) a "jdk/internal/misc/Unsafe" (format (malloc-allocator) ".getAnd{}Long(Ljava/lang/Object;JJ)J" (.name w)) UPDATE bc/LONG (.how w)))
     (known! (mut t) a "jdk/internal/misc/Unsafe" ".allocateUninitializedArray0(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-RAW 0 0)
     (known! (mut t) a "jdk/internal/util/ArraysSupport" ".vectorizedHashCode(Ljava/lang/Object;IIII)I" HASH-ALL 0 0)
     (known! (mut t) a "java/lang/Class" ".isAssignableFrom(Ljava/lang/Class;)Z" ASSIGNABLE 0 0)
@@ -321,6 +325,7 @@
               ; Outside the heap a boolean may be any byte.
               (if (= (.op k) 0) (as-int! b (icmp! b cir/P-NE v (int! b 0))) v))
           (= how PUT) (do (objects/field-store! b (anywhere k) (place! b s) (arg s 3)) (cir/none))
+          (= how UPDATE) (update! b s k)
           (= how SWAP) (swap! b s k)
           (= how FENCE) (do (cir/op0! f cop/OP-FENCE cop/T-VOID (.imm k) 0) (cir/none))
           (= how CLASS) (objects/mirror! b (objects/klass! b (arg s 0)))
@@ -672,6 +677,11 @@
               old (cir/op3! f cop/OP-CMPXCHG cop/T-I64 at (bits! b kind (arg s 3)) (bits! b kind (arg s 4)) 0 bytes)
               was (if (= kind bc/INT) (as-int! b old) old)]
           (if (= (.imm k) 1) was (as-int! b (icmp! b cir/P-EQ was (arg s 3))))))))
+;;; What was there before.
+(defstruct Way-of [(name String) (how i64)])
+(defn update! [(b (ptr Build)) (s (ptr calls/Site)) (k Known)] (-> u32)
+  (let [old (cir/op2! (.f b) cop/OP-ATOMIC-RMW cop/T-I64 (place! b s) (bits! b (.op k) (arg s 3)) (.imm k) (if (= (.op k) bc/INT) 4 8))]
+    (if (= (.op k) bc/INT) (as-int! b old) old)))
 (defn bits! [(b (ptr Build)) (kind i64) (v u32)] (-> u32) (if (= kind bc/INT) (op1! b cop/OP-ZEXT cop/T-I64 v 32) v))
 
 ;;; ---- what may be left to the method ------------------------------------------------------
