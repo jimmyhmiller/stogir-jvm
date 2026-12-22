@@ -33,7 +33,7 @@
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
 (import "jvm.joins" :as joins)
-(import "jvm.build" :use [guess suppose! wrong! Joining joining meet! defers? edge! Edge Carried now enter! Build rare? STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock set-kind! UNSEEN INTERPRETS NOT-COMPILED OFTEN covers? lands-of kind-at fork! leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! bounded! forget! Fixed odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors! class-of unmade-of])
+(import "jvm.build" :use [var-of guess suppose! wrong! Joining joining meet! defers? edge! Edge Carried now enter! Build rare? STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock set-kind! UNSEEN INTERPRETS NOT-COMPILED OFTEN covers? lands-of kind-at fork! leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! bounded! forget! Fixed odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors! class-of unmade-of])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -171,6 +171,48 @@
 (defn budget-of [(b (ptr Build)) (k i64)] (-> i64)
   (let [height (max (loops/height (field b loops) k) (+ (get (.holding b) k) 1))]
     (cond (= height 1) BUDGET (= height 2) OUTER-BUDGET :else 1)))
+
+;;; Whether the instruction at `at` is in the loop whose head is block `head`, or one in that.
+(defn held-by? [(b (ptr Build)) (at i64) (head i64)] (-> bool)
+  (let [(mut k) (loops/within (field b loops) (block-of b at))]
+    (while (and (>= k 0) (!= k head)) (set! k (loops/outer (field b loops) k)))
+    (= k head)))
+
+;;; What local `var` has on every way to `block` so far, or none if it is not one value.
+(defn brought [(b (ptr Build)) (block u32) (var u32)] (-> u32)
+  (let [f (.f b)
+        (mut e) (.pred-first (cir/blk f block))
+        (mut v) (cir/none)
+        (mut one) true]
+    (while (and one (!= e (cir/none)))
+      (let [x (cir/resolve f (cir/read-var! f var (.from (cir/edge f e))))]
+        (when (and (!= v (cir/none)) (!= v x)) (set! one false))
+        (set! v x)
+        (set! e (.next (cir/edge f e)))))
+    (if one (cir/resolve f v) (cir/none))))
+
+;;; The loop at `bci`, begun, to whose head `entry` every way in goes by now: a local that
+;;; nothing in it writes is the value it came with, with all that is known of that. (Else it
+;;; would be some value of the head's until every way round is there.)
+(defn keep-same! [(b (ptr Build)) (bci i64) (entry u32)] (-> void)
+  (let [c (code-of b)
+        n (len (.bytes c))
+        head (block-of b bci)
+        (mut written) (ArrayList::new [bool] (malloc-allocator))
+        (mut at) 0]
+    (extend-zeroed! (mut written) (+ (locals b) 1))
+    (while (< at n)
+      (let [slot (bc/slot-written c at)]
+        (when (and (>= slot 0) (held-by? b at head))
+          (set! (mut written) slot true)
+          (set! (mut written) (+ slot 1) true)))
+      (set! at (bc/next-at c at)))
+    (for [i (range 0 (locals b))]
+      (let [k (kind-at b i)]
+        (when (and (value-kind? k) (and (not (get written i)) (wanted? b bci i)))
+          (let [v (brought b entry (var-of b i k))]
+            (when (and (!= v (cir/none)) (< (unmade-of b v) 0)) (cir/def-var! (.f b) (var-of b i k) v))))))
+    (free! (mut written))))
 
 (defn block-of [(b (ptr Build)) (bci i64)] (-> i64) (get (.block-at b) bci))
 
@@ -750,8 +792,11 @@
                                 (joins/arrive! b bci (rounds/entry r) true)
                                 (write-head! b r bci)
                                 (cir/set-block! f here)
-                                (joins/carry! b bci))
-            :else (joins/arrive! b bci here (and (loops/head? (field b loops) (block-of b bci)) (!= bci (.peeling b))))))
+                                (joins/carry! b bci)
+                                (keep-same! b bci (rounds/entry r)))
+            :else (let [loop (and (loops/head? (field b loops) (block-of b bci)) (!= bci (.peeling b)))]
+                    (joins/arrive! b bci here loop)
+                    (when loop (keep-same! b bci here)))))
     (while (and on (not (declined? b)))
       (set! on (instruction! b at))
       (let [next (bc/next-at c at)]

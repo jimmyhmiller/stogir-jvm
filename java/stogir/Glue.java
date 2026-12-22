@@ -165,7 +165,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50, GUESS = 51;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50, GUESS = 51, HOLDS = 52;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -332,6 +332,11 @@ public final class Glue extends JVMCIServiceLocator {
                 case ELEMENT: {
                     ResolvedJavaType t = ((ResolvedJavaType) handles.get((int) a)).getComponentType();
                     return t == null ? -1 : bound(t);
+                }
+                // What an array of class a holds, as JavaKind numbers it, or -1 if a is no array.
+                case HOLDS: {
+                    JavaType t = ((ResolvedJavaType) handles.get((int) a)).getComponentType();
+                    return t == null ? -1 : t.getJavaKind().ordinal();
                 }
                 // Of the receivers at a call (b >> 8) in a, seen by the interpreter: how many
                 // classes it has (0); how many of a thousand were of others (1); the kth class by how

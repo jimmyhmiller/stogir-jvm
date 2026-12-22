@@ -186,6 +186,7 @@
               :unhook (function a "SharedRuntime::OSR_migration_end")
               :vm-call (.vm-call made) :new-instance (function a "JVMCIRuntime::new_instance")
               :new-array (function a "JVMCIRuntime::new_array") :new-arrays (function a "JVMCIRuntime::new_multi_array")
+              :copies (copies a)
               :copy (entry-point a "StubRoutines::_generic_arraycopy") :copy-words (entry-point a "StubRoutines::_jlong_disjoint_arraycopy")
               :intrinsics (field c intrinsics)
               :hash-shift (ask/needed a ask/CONSTANT "markWord::hash_shift") :hash-mask (ask/needed a ask/CONSTANT "markWord::hash_mask")
@@ -200,6 +201,13 @@
 (defn of-regions [(a (ptr ask/Asker)) (regions bool) (name String)] (-> i64)
   (if regions (ask/needed a ask/CONSTANT (format (malloc-allocator) "G1ThreadLocalData::{}" name)) 0))
 (defn function [(a (ptr ask/Asker)) (name String)] (-> u64) (p/cast u64 (ask/needed a ask/ADDRESS name)))
+;;; By JavaKind; none for references, which a collector is told of.
+(defn copies [(a (ptr ask/Asker))] (-> (ArrayList u64))
+  (let [(mut all) (ArrayList::new [u64] (malloc-allocator))]
+    (for [k ["jbyte" "jbyte" "jshort" "jshort" "jint" "jint" "jlong" "jlong"]]
+      (push! (mut all) (entry-point a (format (malloc-allocator) "StubRoutines::_{}_arraycopy" k))))
+    all))
+
 (defn entry-point [(a (ptr ask/Asker)) (name String)] (-> u64) (p/cast u64 (ask/needed a ask/FIELD name)))
 
 ;;; What there is about the method, or the VM, that is not compiled yet; empty if nothing.
@@ -550,6 +558,7 @@
               (when (and (= words (: 0 u64)) (> (ask/ask a ask/INLINED 0 1) 0)) (set! words (attempt! c a vm (mut what) bci false)))
               (free! (mut (.bases what)))
               (free! (mut (.scales what)))
+              (free! (mut (.copies what)))
               (free! (mut (.needed what)))
               words)))))
 

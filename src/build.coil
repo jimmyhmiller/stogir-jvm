@@ -145,6 +145,7 @@
    (class-klass i64) (class-array-klass i64) (modifiers i64) (super i64) (layout i64) (state i64) (ready i64) (mirror i64)
    (no-klass i64)                    ; an inline cache's class before it has one
    (compiled-entry i64)              ; where a method says where its code is
+   (copies (ArrayList u64))          ; by the kind of an array's elements, the VM's routine that copies some
    (needed (ArrayList u64))          ; the `new`s whose objects have to be made, as site-of has them
    (spares bool)                     ; whether the others are not
    (post-exceptions i64)])           ; where in the thread it says a debugger wants to see them

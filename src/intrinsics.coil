@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [elements WRITES Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
+(import "jvm.build" :use [number-of leaf-call! class-of bound-of elements WRITES Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -55,6 +55,8 @@
 (const INFLATE 37)   ; bytes to chars, in an array of elements `op`
 (const COMPARE 38)   ; two arrays of bytes by the first of their elements that differ, or their lengths
 (const FIND 39)      ; where a char is in some of an array of bytes; elements of `op`, as COMPARE
+(const MAKE-RAW 40)  ; an array of a class given as an object, of whatever was in memory
+(const HASH-ALL 41)  ; what some elements of an array hash to together, each time 31 times that and the next
 (const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
 
 (defn table! [(a (ptr ask/Asker))] (-> (ArrayList Known))
@@ -136,6 +138,8 @@
     (known! (mut t) a "java/lang/Float" ".valueOf(F)Ljava/lang/Float;" BOXED 0 0)
     (known! (mut t) a "java/lang/Double" ".valueOf(D)Ljava/lang/Double;" BOXED 0 0)
     (known! (mut t) a "java/lang/reflect/Array" ".newArray(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-ARRAY 0 0)
+    (known! (mut t) a "jdk/internal/misc/Unsafe" ".allocateUninitializedArray0(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-RAW 0 0)
+    (known! (mut t) a "jdk/internal/util/ArraysSupport" ".vectorizedHashCode(Ljava/lang/Object;IIII)I" HASH-ALL 0 0)
     (known! (mut t) a "java/lang/Class" ".isAssignableFrom(Ljava/lang/Class;)Z" ASSIGNABLE 0 0)
     (known! (mut t) a "java/lang/Class" ".getModifiers()I" MODIFIERS 0 0)
     (known! (mut t) a "java/lang/Class" ".isInterface()Z" MODIFIERS 0 INTERFACE-MODIFIER)
@@ -247,9 +251,14 @@
         (let [k (get (.intrinsics (.vm b)) i)
               how (.how k)]
           (cond (= how HASH) (hash! b s h (mut m) result)
-                (= how COPY) (copy! b s h (mut m) result)
+                (= how COPY) (let [kind (held-in b (arg s 0))]
+                               (if (and (and (>= kind 0) (!= kind bc/OBJECT)) (= kind (held-in b (arg s 2))))
+                                   (copy-plain! b s h kind (mut m) result)
+                                   (copy! b s h (mut m) result)))
                 (= how MAKE) (make! b s h (mut m) result)
-                (= how MAKE-ARRAY) (make-array! b s h (mut m) result)
+                (= how MAKE-ARRAY) (make-array! b s h (arg s 0) (arg s 1) true (mut m) result)
+                (= how MAKE-RAW) (make-array! b s h (arg s 1) (arg s 2) false (mut m) result)
+                (= how HASH-ALL) (hash-all! b s h (mut m) result)
                 (= how CLONE) (clone! b s h (mut m) result)
                 (= how LENGTH-OF) (length-of! b s h (mut m) result)
                 (= how IS-ARRAY) (is-array! b s (mut m) result)
@@ -468,6 +477,40 @@
     (meet! b (mut m) result (as-int! b (both! b cop/OP-ADD (cir/use-var! f i) (right! b (lowest! b (cir/use-var! f signs)) 3))))
     (enter! f none)
     (meet! b (mut m) result count)))
+
+;;; ---- hashes ---------------------------------------------------------------------------------
+
+;;; An array, from where, how many, what it hashes to so far, and what its elements are, as the
+;;; VM numbers types: 4 for bytes that are chars, 5 chars, 8 bytes, 9 shorts, 10 ints. Four at a
+;;; time, each by the power of 31 that it comes to.
+(defn hash-all! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        type (number-of b (arg s 4) -1)
+        size (cond (or (= type 4) (= type 8)) 1 (or (= type 5) (= type 9)) 2 (= type 10) 4 :else 0)]
+    (if (= size 0)
+        (meet! b (mut m) result (calls/call! b s h))
+        (let [scale (/ size 2)
+              signed (or (= type 8) (= type 9))
+              n (wide! b (arg s 2))
+              from (nth! b (elements! b (arg s 0) BYTES (cir/none)) (wide! b (arg s 1)) scale)
+              i (cir/new-var! f cop/T-I64)
+              so-far (cir/new-var! f cop/T-I32)
+              powers [31 961 29791 923521]]
+          (cir/def-var! f i (long! b 0))
+          (cir/def-var! f so-far (arg s 3))
+          (for [step [4 1]]
+            (let [l (strides! b i n step true)
+                  (mut sum) (cir/op2! f cop/OP-MUL cop/T-I32 (cir/use-var! f so-far) (int! b (get powers (- step 1))) 0 0)
+                  p (nth! b from (.i l) scale)]
+              (for [k (range 0 step)]
+                (let [x (as-int! b (cir/load-mem! f cop/T-I64 p (* k size) size signed))
+                      left (- (- step 1) k)]
+                  (set! sum (cir/op2! f cop/OP-ADD cop/T-I32 sum
+                                      (if (= left 0) x (cir/op2! f cop/OP-MUL cop/T-I32 x (int! b (get powers (- left 1))) 0 0)) 0 0))))
+              (cir/def-var! f so-far sum)
+              (stride! b l)
+              (enter! f (.rest l))))
+          (meet! b (mut m) result (cir/use-var! f so-far))))))
 
 ;;; ---- chars in arrays of bytes --------------------------------------------------------------
 
@@ -730,6 +773,75 @@
       (meet! b (mut m) result (objects/mirror! b over)))
     (call! b s h slow (mut m) result)))
 
+;;; What the array `v` is known to have for elements, as JavaKind numbers it, or -1.
+(defn held-in [(b (ptr Build)) (v u32)] (-> i64)
+  (let [sure (class-of b v)
+        t (if (>= sure 0) sure (bound-of b v))]
+    (if (< t 0) -1 (ask/ask (.asker b) ask/HOLDS t 0))))
+
+;;; `bytes` bytes, at once, from the first on and as many up to the last: all are read before any
+;;; is written, as the one may lie over the other.
+(defn ends! [(b (ptr Build)) (from u32) (to u32) (n u32) (size i64) (each i64)] (-> void)
+  (let [f (.f b)
+        last (cir/op2! f cop/OP-ADD cop/T-I64 from n 0 0)
+        end (cir/op2! f cop/OP-ADD cop/T-I64 to n 0 0)
+        (mut first) (ArrayList::new [u32] (malloc-allocator))
+        (mut rest) (ArrayList::new [u32] (malloc-allocator))]
+    (for [k (range 0 each)]
+      (push! (mut first) (cir/load-mem! f cop/T-I64 from (* k size) size false))
+      (push! (mut rest) (cir/load-mem! f cop/T-I64 last (- 0 (* (+ k 1) size)) size false)))
+    (for [k (range 0 each)]
+      (cir/store-mem! f to (get first k) (* k size) size)
+      (cir/store-mem! f end (get rest k) (- 0 (* (+ k 1) size)) size))
+    (free! (mut first))
+    (free! (mut rest))))
+
+;;; Elements of a kind that both arrays are known to have, and is no reference. A few bytes are
+;;; copied here: most strings are short.
+(defn copy-plain! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (kind i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        slow (cold! b)
+        x (arg s 0)
+        y (arg s 2)
+        i (wide! b (arg s 1))
+        j (wide! b (arg s 3))
+        n (wide! b (arg s 4))]
+    (some! b x slow)
+    (some! b y slow)
+    (need! b (icmp! b cir/P-SGE n (long! b 0)) slow)
+    (there! b x i n 0 slow)
+    (there! b y j n 0 slow)
+    (let [from (elements! b x kind (arg s 1))
+          to (elements! b y kind (arg s 3))]
+      (when (= (get (.scales (.vm b)) kind) 1)
+        (let [many (cir/new-block! f)]
+          (need! b (icmp! b cir/P-ULE n (long! b 32)) many)
+          (for [least [16 8 4]]
+            (let [on (cir/new-block! f) fewer (cir/new-block! f)]
+              (cir/condbr! f (icmp! b cir/P-UGE n (long! b least)) on fewer)
+              (enter! f on)
+              (ends! b from to n (min 8 least) (if (= least 16) 2 1))
+              (meet! b (mut m) result (cir/none))
+              (enter! f fewer)))
+          (let [none (cir/new-block! f)]
+            (need! b (icmp! b cir/P-NE n (long! b 0)) none)
+            ; Of three the middle one too; of fewer that is one of the others.
+            (let [half (right! b n 1)
+                  middle (read! b (nth! b from half 0) 1)
+                  first (read! b from 1)
+                  end (cir/op2! f cop/OP-ADD cop/T-I64 from n 0 0)
+                  last (cir/load-mem! f cop/T-I64 end -1 1 false)]
+              (cir/store-mem! f to first 0 1)
+              (cir/store-mem! f (nth! b to half 0) middle 0 1)
+              (cir/store-mem! f (cir/op2! f cop/OP-ADD cop/T-I64 to n 0 0) last -1 1))
+            (meet! b (mut m) result (cir/none))
+            (enter! f none)
+            (meet! b (mut m) result (cir/none)))
+          (enter! f many)))
+      (leaf-call! b (get (.copies (.vm b)) kind) [from to n])
+      (meet! b (mut m) result (cir/none)))
+    (call! b s h slow (mut m) result)))
+
 ;;; The VM's copy does all of it but what throws. It says how many it did, the other way
 ;;; round, if not all: from there on the method itself does it, or throws.
 (defn copy! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
@@ -805,15 +917,15 @@
       (cir/store-mem! f o n (.length-offset (.vm b)) 4)
       (Raw :array o :first base :bytes (cir/op2! f cop/OP-SUB cop/T-I64 size base 0 0)))))
 
-(defn make-array! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+(defn make-array! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (c u32) (n u32) (zeros bool) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
-        slow (cold! b)
-        c (arg s 0)]
+        slow (cold! b)]
     (some! b c slow)
     (let [klass (klass-of! b c (.class-array-klass (.vm b)))]
       (some! b klass slow)
-      (let [r (raw-array! b klass (word! b bc/INT (arg s 1)) slow)]
-        (cir/op3! f cop/OP-MEMSETV cop/T-VOID (cir/op2! f cop/OP-ADD cop/T-I64 (.array r) (.first r) 0 0) (long! b 0) (.bytes r) 0 0)
+      (let [r (raw-array! b klass (word! b bc/INT n) slow)]
+        (when zeros
+          (cir/op3! f cop/OP-MEMSETV cop/T-VOID (cir/op2! f cop/OP-ADD cop/T-I64 (.array r) (.first r) 0 0) (long! b 0) (.bytes r) 0 0))
         (objects/publish! b)
         (meet! b (mut m) result (.array r))))
     (call! b s h slow (mut m) result)))

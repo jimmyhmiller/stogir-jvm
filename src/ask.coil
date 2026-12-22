@@ -67,6 +67,7 @@
 (const THREW 49)
 (const STAYS 50)
 (const GUESS 51)
+(const HOLDS 52)
 (const TYPE-NAME 4)
 (const CODE 1)
 (const SIGNATURE 2)
