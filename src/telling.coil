@@ -1,0 +1,57 @@
+;;; What is told of how a method is compiled, if a variable of the environment asks for it:
+;;; STOGIR_JVM_INLINING, of each call what is done with it, and by what; STOGIR_JVM_OBJECTS, of
+;;; each object that was not made at its `new`, where it is made after all.
+(module jvm.telling)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "jvm.ask" :as ask)
+(import "jvm.build" :use [Build Unmade code-of])
+(import "jvm.bytecode" :as bc)
+
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(defn told? [(name (ptr i8))] (-> bool) (!= (p/cast u64 (getenv name)) 0))
+(defn text-of [(b (slice u8))] (-> String) (cast String b))
+
+(defn say [(b (ptr Build)) (at i64) (what String) (method i64) (why String)] (-> void)
+  (let [a (.asker b)
+        (mut callee) (ask/bytes a ask/NAME method)
+        (mut caller) (ask/bytes a ask/NAME (.handle (.method b)))
+        (mut root) (ask/bytes a ask/NAME 0)]
+    (ask/say a (format (malloc-allocator) "inlining: {} | {} @ {} | {} {} | {}" (text-of (slice root)) (text-of (slice caller)) at what (text-of (slice callee)) why))
+    (free! (mut callee))
+    (free! (mut caller))
+    (free! (mut root))))
+
+;;; Object `x` is made at `at`, because of the instruction there, or of `why`.
+(defn say-made [(b (ptr Build)) (at i64) (x Unmade) (why String)] (-> void)
+  (when (told? c"STOGIR_JVM_OBJECTS")
+    (let [a (.asker b)
+          (mut caller) (ask/bytes a ask/NAME (.handle (.method b)))
+          (mut root) (ask/bytes a ask/NAME 0)
+          (mut class) (ask/bytes a ask/TYPE-NAME (.type x))]
+      (ask/say a (format (malloc-allocator) "object: {} | {} of {} | {} @ {} op {} | {}" (text-of (slice root)) (text-of (slice class)) (.site x) (text-of (slice caller)) at
+                         (if (< at 0) 0 (bc/u1 (code-of b) at)) why))
+      (free! (mut caller))
+      (free! (mut root))
+      (free! (mut class)))))
+
+;;; Object `x`, once the method is built, has to be made after all: what uses it.
+(defn say-used [(b (ptr Build)) (x Unmade)] (-> void)
+  (when (told? c"STOGIR_JVM_OBJECTS")
+    (let [f (.f b)]
+      (say-made b -1 x (format (malloc-allocator) "value {}, not made" (.value x)))
+      (for [v (range 0 (len (.values f)))]
+        (let [y (cir/val f (cast u32 v))]
+          (for [i (range 0 (cast i64 (.nops y)))]
+            (when (= (cir/operand f y (cast u32 i)) (.value x))
+              (say-made b -1 x (format (malloc-allocator) "used by value {} op {}, its {}{}" v (cast i64 (.op y)) i
+                                       (if (cir/dead? f (cast u32 v)) ", which nothing uses" "")))))))
+      (for [e (range 0 (len (.edges f)))]
+        (let [d (cir/edge f (cast u32 e))]
+          (for [i (range 0 (cast i64 (.arg-count d)))]
+            (when (= (cir/edge-arg f (cast u32 e) (cast u32 i)) (.value x))
+              (say-made b -1 x (format (malloc-allocator) "given by block {} to {}, its {}" (.from d) (.to d) i)))))))))

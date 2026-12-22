@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [enter! object-of Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
+(import "jvm.build" :use [Joining meet! enter! object-of Build Known STATIC SPECIAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -36,6 +36,7 @@
 (const CLONE 17)     ; of an array
 (const INSTANCE 18)  ; whether an object is of a class given so
 (const NOTHING 19)
+(const BOXED 23)     ; the object that valueOf gives for a number
 (const FIXED 20)     ; whether the reference is known now
 (const ODDS 22)      ; what is given, 0 or 1, of which there are counts so far: made in compile.coil
 (const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
@@ -108,6 +109,13 @@
     (let [referent (ask/needed a ask/OFFSET "java.lang.ref.Reference.referent")]
       (known! (mut t) a "java/lang/ref/Reference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent)
       (known! (mut t) a "java/lang/ref/PhantomReference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent))
+    (known! (mut t) a "java/lang/Byte" ".valueOf(B)Ljava/lang/Byte;" BOXED 0 0)
+    (known! (mut t) a "java/lang/Short" ".valueOf(S)Ljava/lang/Short;" BOXED 0 0)
+    (known! (mut t) a "java/lang/Character" ".valueOf(C)Ljava/lang/Character;" BOXED 0 0)
+    (known! (mut t) a "java/lang/Integer" ".valueOf(I)Ljava/lang/Integer;" BOXED 0 0)
+    (known! (mut t) a "java/lang/Long" ".valueOf(J)Ljava/lang/Long;" BOXED 0 0)
+    (known! (mut t) a "java/lang/Float" ".valueOf(F)Ljava/lang/Float;" BOXED 0 0)
+    (known! (mut t) a "java/lang/Double" ".valueOf(D)Ljava/lang/Double;" BOXED 0 0)
     (known! (mut t) a "java/lang/reflect/Array" ".newArray(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-ARRAY 0 0)
     (memory! (mut t) a)
     t))
@@ -151,7 +159,7 @@
       (for [i (range 0 (len (.intrinsics (.vm b))))] (when (= (.id (get (.intrinsics (.vm b)) i)) id) (set! at i))))
     at))
 
-(defn done! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> bool)
+(defn done! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> bool)
   (let [i (found b h)]
     (if (or (< i 0) (odds? b h))
         false
@@ -163,7 +171,11 @@
                 (= how MAKE-ARRAY) (make-array! b s h (mut m) result)
                 (= how CLONE) (clone! b s h (mut m) result)
                 (= how INSTANCE) (instance! b s h (mut m) result)
-                :else (calls/meet! b (mut m) result (simple! b s k)))
+                (= how BOXED) (let [was (calls/args-back! b s)
+                                    v (objects/box! b (.at s) h (arg s 0))]
+                                (set! (.depth (field b kinds)) was)
+                                (meet! b (mut m) result v))
+                :else (meet! b (mut m) result (simple! b s k)))
           true))))
 
 ;;; Whether the method `h` only gives back what it is given and counts it.
@@ -238,9 +250,9 @@
   (let [x (cir/new-block! (.f b))]
     (cir/mark-cold! (.f b) x)
     x))
-(defn call! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (slow u32) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn call! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (slow u32) (m (mut Joining)) (result u32)] (-> void)
   (enter! (.f b) slow)
-  (calls/meet! b (mut m) result (calls/call! b s h)))
+  (meet! b (mut m) result (calls/call! b s h)))
 ;;; On if `c`; else to `slow`.
 (defn need! [(b (ptr Build)) (c u32) (slow u32)] (-> void)
   (let [on (cir/new-block! (.f b))]
@@ -249,7 +261,7 @@
 (defn some! [(b (ptr Build)) (v u32) (slow u32)] (-> void) (need! b (icmp! b cir/P-NE v (long! b 0)) slow))
 
 ;;; The hash in the header of an object that is not locked, if it was asked for before.
-(defn hash! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn hash! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
         vm (.vm b)
         slow (cold! b)
@@ -259,12 +271,12 @@
           hash (cir/op2! f cop/OP-AND cop/T-I64 (cir/op2! f cop/OP-LSHR cop/T-I64 mark (long! b (.hash-shift vm)) 0 0) (long! b (.hash-mask vm)) 0 0)]
       (need! b (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 mark (long! b 3) 0 0) (long! b 1)) slow)
       (some! b hash slow)
-      (calls/meet! b (mut m) result (as-int! b hash))
+      (meet! b (mut m) result (as-int! b hash))
       (call! b s h slow (mut m) result))))
 
 ;;; The VM's copy does all of it but what throws. It says how many it did, the other way
 ;;; round, if not all: from there on the method itself does it, or throws.
-(defn copy! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn copy! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
         slow (cold! b)
         (mut words) (ArrayList::new [u32] (malloc-allocator))]
@@ -274,12 +286,12 @@
           kept [(arg s 1) (arg s 3) (arg s 4)]]
       (free! (mut words))
       (need! b (icmp! b cir/P-EQ left (int! b 0)) slow)
-      (calls/meet! b (mut m) result (cir/none))
+      (meet! b (mut m) result (cir/none))
       (enter! f slow)
       (let [did (cir/op2! f cop/OP-XOR cop/T-I32 left (int! b -1) 0 0)]
         (for [k (range 0 3)]
           (set! (field s values) (get ints k) (cir/op2! f (if (= k 2) cop/OP-SUB cop/OP-ADD) cop/T-I32 (get kept k) did 0 0))))
-      (calls/meet! b (mut m) result (calls/java-call! b s h STATIC))
+      (meet! b (mut m) result (calls/java-call! b s h STATIC))
       (for [k (range 0 3)] (set! (field s values) (get ints k) (get kept k))))))
 
 ;;; The VM's own structure of the class that object `c` is, or 0.
@@ -288,7 +300,7 @@
   (certified! b (cir/load-mem! (.f b) cop/T-I64 klass (.layout (.vm b)) 4 true) KLASSES 4 (| READS KEPT)))
 
 ;;; An object of a class that is ready, in the thread's own piece of the heap.
-(defn make! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn make! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [c (object-of b (arg s 1))
         t (link/type-of-handle (.asker b) (if (< c 0) -1 (ask/ask (.asker b) ask/NAMED-TYPE c 0)))]
     (if (= (.size t) 0)
@@ -297,10 +309,10 @@
               o (objects/carve! b (long! b (.klass t)) (long! b (.size t)) slow)]
           (objects/clear! b o t)
           (objects/publish! b)
-          (calls/meet! b (mut m) result o)
+          (meet! b (mut m) result o)
           (call! b s h slow (mut m) result)
           (set! (.type m) (.handle t))))))
-(defn make-any! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn make-any! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
         vm (.vm b)
         slow (cold! b)
@@ -319,7 +331,7 @@
           (when (!= first from) (cir/store-mem! f o (long! b 0) first 4))
           (cir/op3! f cop/OP-MEMSETV cop/T-VOID (cir/addi! f o from) (long! b 0) (cir/op2! f cop/OP-SUB cop/T-I64 size (long! b from) 0 0) 0 0)
           (objects/publish! b)
-          (calls/meet! b (mut m) result o))))
+          (meet! b (mut m) result o))))
     (call! b s h slow (mut m) result)))
 
 ;;; An array of `n` elements of class `klass`, not yet its elements: it, where they begin and
@@ -337,7 +349,7 @@
       (cir/store-mem! f o n (.length-offset (.vm b)) 4)
       (Raw :array o :first base :bytes (cir/op2! f cop/OP-SUB cop/T-I64 size base 0 0)))))
 
-(defn make-array! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn make-array! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
         slow (cold! b)
         c (arg s 0)]
@@ -347,11 +359,11 @@
       (let [r (raw-array! b klass (word! b bc/INT (arg s 1)) slow)]
         (cir/op3! f cop/OP-MEMSETV cop/T-VOID (cir/op2! f cop/OP-ADD cop/T-I64 (.array r) (.first r) 0 0) (long! b 0) (.bytes r) 0 0)
         (objects/publish! b)
-        (calls/meet! b (mut m) result (.array r))))
+        (meet! b (mut m) result (.array r))))
     (call! b s h slow (mut m) result)))
 
 ;;; Of an array, its words. The new one is young, so no collector need be told.
-(defn clone! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn clone! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
         slow (cold! b)
         o (arg s 0)
@@ -364,10 +376,10 @@
                   (cir/op2! f cop/OP-LSHR cop/T-I64 size (long! b 3) 0 0)]]
       (leaf-value! b (.copy-words (.vm b)) cop/T-VOID values)
       (objects/publish! b)
-      (calls/meet! b (mut m) result (.array r)))
+      (meet! b (mut m) result (.array r)))
     (call! b s h slow (mut m) result)))
 
-(defn instance! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+(defn instance! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [c (object-of b (arg s 0))
         named (if (< c 0) -1 (ask/ask (.asker b) ask/NAMED-TYPE c 0))
         o (arg s 1)]
@@ -376,13 +388,13 @@
         ; The class is known: as instanceof is done.
         (let [t (link/type-of-handle (.asker b) named)]
           (if (objects/surely? b o t)
-              (calls/meet! b (mut m) result (int! b 1))
+              (meet! b (mut m) result (int! b 1))
               (let [null (cir/new-block! (.f b))]
                 (some! b o null)
-                (calls/meet! b (mut m) result (as-int! b (objects/is! b o t)))
+                (meet! b (mut m) result (as-int! b (objects/is! b o t)))
                 (enter! (.f b) null)
-                (calls/meet! b (mut m) result (int! b 0))))))))
-(defn instance-of-any! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
+                (meet! b (mut m) result (int! b 0))))))))
+(defn instance-of-any! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
   (let [f (.f b)
         slow (cold! b)
         null (cir/new-block! f)
@@ -390,7 +402,7 @@
         klass (klass-of! b (arg s 0) (.class-klass (.vm b)))]
     (some! b klass slow)
     (some! b o null)
-    (calls/meet! b (mut m) result (as-int! b (objects/extends! b (objects/klass! b o) klass (cir/none))))
+    (meet! b (mut m) result (as-int! b (objects/extends! b (objects/klass! b o) klass (cir/none))))
     (enter! f null)
-    (calls/meet! b (mut m) result (int! b 0))
+    (meet! b (mut m) result (int! b 0))
     (call! b s h slow (mut m) result)))

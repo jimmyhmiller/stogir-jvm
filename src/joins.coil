@@ -1,0 +1,349 @@
+;;; Objects that were not made, where ways meet (build.coil, Unmade).
+;;;
+;;; Each way ends in an empty block, and once all of them are there it is seen what the slots
+;;; have at the end of each. A slot that has the same object on every way, made on none, has it
+;;; after that too. One that has another on each way, all of one class and made on none, has
+;;; one that is not made after that either: its fields are whatever those of the one were that
+;;; it came with. If neither is so, or if the program could tell the difference, because
+;;; another slot has one of those objects on one way and something else on another, they are
+;;; made at the ends of the ways that have them.
+;;;
+;;; Where a loop begins, not all the ways are there yet: those round it come later. What a slot
+;;; has at the ends of the others is taken to be what it has every round, and each way round is
+;;; seen to be so once it is written. If one is not, the method is built again, told of it: the
+;;; slot then has an object that is another every round, or if it cannot, one that is made.
+(module jvm.joins)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "jvm.bytecode" :as bc)
+(import "jvm.objects" :as objects)
+(import "jvm.build" :use [Build Joining Edge Carried Unmade Part Unwritten enter! edge! code-of locals depth top kind-at inlined? bit-set? live-at var-of now unmade-of site-of part-kind
+                          long! is-one-of! give! type-of])
+
+;;; A variable that has an object and is wanted after the ways meet; by `key` it is known
+;;; again when the method is built anew. `is` is what is known of it once the ways are ended:
+;;; the object, never made, that it has then, by its number, or -1; it is `new` if it is none of
+;;; those the ways have.
+(defstruct Entry [(var u32) (key u64) (is i64) (new bool)])
+
+;;; Where ways meet, before the instruction at `at` of `b`; if `result` is one, that is on the
+;;; stack then, of kind `kind`. `values` is what each entry has at the end of each of `ends`.
+(defstruct Meeting
+  [(b (ptr Build)) (at i64) (result u32) (kind i64)
+   (ends (ArrayList u32)) (direct bool)
+   (entries (ArrayList Entry)) (values (ArrayList u32))])
+
+(defn meeting [(b (ptr Build)) (at i64) (direct bool)] (-> Meeting)
+  (let [heap (malloc-allocator)]
+    (Meeting :b b :at at :result (cir/none) :kind bc/VOID :ends (ArrayList::new [u32] heap) :direct direct
+             :entries (ArrayList::new [Entry] heap) :values (ArrayList::new [u32] heap))))
+(defn free-meeting! [(m (ptr Meeting))] (-> void)
+  (free! (field m ends))
+  (free! (field m entries))
+  (free! (field m values)))
+
+(defn mixed [(x u64) (i i64)] (-> u64) (+ (* (+ x (: 0x9E3779B97F4A7C15 u64)) (: 0xBF58476D1CE4E5B9 u64)) (cast u64 i)))
+
+(defn entry! [(m (ptr Meeting)) (var u32) (key u64)] (-> void)
+  (let [(mut there) false]
+    (for [e (.entries m)] (when (= (.var e) var) (set! there true)))
+    (when (not there) (push! (field m entries) (Entry :var var :key key :is -1 :new false)))))
+
+;;; The slots of `b` that have an object and are wanted at `at`, and of what called it.
+(defn slots! [(m (ptr Meeting)) (b (ptr Build)) (at i64)] (-> void)
+  (let [(mut live) (live-at b at)
+        key (site-of b at)]
+    (for [i (range 0 (top b))]
+      (when (and (= (kind-at b i) bc/OBJECT) (or (>= i (locals b)) (bit-set? (slice live) i)))
+        (let [v (if (< i (len (.given b))) (get (.given b) i) (cir/none))
+              u (if (= v (cir/none)) -1 (unmade-of b v))]
+          (cond (= v (cir/none)) (entry! m (var-of b i bc/OBJECT) (mixed key (+ i 1)))
+                ; It has that throughout, made or not.
+                (>= u 0) (entry! m (.self (get (.unmade (.whole b)) u)) (mixed key (+ i 1)))
+                :else (do)))))
+    (free! (mut live))
+    (when (inlined? b) (slots! m (.caller b) (.call-at b)))))
+
+(defn value-of [(m (ptr Meeting)) (e i64) (way i64)] (-> u32) (get (.values m) (+ (* e (len (.ends m))) way)))
+(defn unmade-at [(m (ptr Meeting)) (e i64) (way i64)] (-> i64) (unmade-of (.b m) (value-of m e way)))
+
+;;; What every entry has at the end of every way; with the objects in those that have one
+;;; that is not made, the same on all.
+(defn read! [(m (ptr Meeting))] (-> void)
+  (let [b (.b m)
+        f (.f b)
+        n (len (.ends m))
+        (mut e) 0]
+    (clear! (field m values))
+    (while (< e (len (.entries m)))
+      (let [x (get (.entries m) e)]
+        (for [way (range 0 n)]
+          (cir/set-block! f (get (.ends m) way))
+          (push! (field m values) (cir/resolve f (now b bc/OBJECT (cir/use-var! f (.var x))))))
+        (let [u (if (.direct m) -1 (same m e))]
+          (when (>= u 0) (parts! m u (.key x)))))
+      (set! e (+ e 1)))))
+(defn parts! [(m (ptr Meeting)) (u i64) (key u64)] (-> void)
+  (let [w (.whole (.b m)) x (get (.unmade w) u)]
+    (for [k (range 0 (.count x))]
+      (let [p (get (.parts w) (+ (.first x) k))]
+        (when (= (.kind p) bc/OBJECT) (entry! m (.var p) (mixed key (+ k 1))))))))
+
+;;; The object, not made, that entry `e` has at the end of every way, and after that, or -1.
+(defn same [(m (ptr Meeting)) (e i64)] (-> i64)
+  (let [u (unmade-at m e 0) (mut yes) (>= u 0)]
+    (for [way (range 1 (len (.ends m)))] (when (!= (unmade-at m e way) u) (set! yes false)))
+    (if (and yes (not (told-of-like? m e))) u -1)))
+
+;;; What a building of the method before this was wrong to take an entry for: with the key
+;;; itself, one that need not be made; with this, one that is the same every round.
+(defn other-every-round [(key u64)] (-> u64) (mixed key 1000003))
+(defn told-of? [(b (ptr Build)) (key u64)] (-> bool)
+  (let [(mut yes) false]
+    (for [s (.needed (.vm b))] (when (= s key) (set! yes true)))
+    yes))
+(defn tell! [(b (ptr Build)) (key u64)] (-> void)
+  (when (not (told-of? b key)) (push! (field (.vm b) needed) key)))
+;;; Whether entry `e`, or one that has what it has on every way, was told of.
+(defn told-of-like? [(m (ptr Meeting)) (e i64)] (-> bool)
+  (let [(mut yes) false]
+    (when (> (len (.needed (.vm (.b m)))) 0)
+      (for [o (range 0 (len (.entries m)))]
+        (let [key (.key (get (.entries m) o))]
+          (when (and (not yes) (and (or (told-of? (.b m) key) (told-of? (.b m) (other-every-round key))) (alike? m e o))) (set! yes true)))))
+    yes))
+(defn alike? [(m (ptr Meeting)) (x i64) (y i64)] (-> bool)
+  (let [(mut yes) true]
+    (for [way (range 0 (len (.ends m)))] (when (!= (value-of m x way) (value-of m y way)) (set! yes false)))
+    yes))
+(defn any-unmade? [(m (ptr Meeting)) (e i64)] (-> bool)
+  (let [(mut yes) false]
+    (for [way (range 0 (len (.ends m)))] (when (>= (unmade-at m e way) 0) (set! yes true)))
+    yes))
+
+;;; Whether entries `x` and `y` have the same on some ways and not on others.
+(defn parted? [(m (ptr Meeting)) (x i64) (y i64)] (-> bool)
+  (let [(mut alike) false (mut other) false]
+    (for [way (range 0 (len (.ends m)))]
+      (if (= (value-of m x way) (value-of m y way)) (set! alike true) (set! other true)))
+    (and alike other)))
+
+;;; Whether the different objects that entry `e` has can be one that is not made.
+(defn one? [(m (ptr Meeting)) (e i64)] (-> bool)
+  (let [b (.b m)
+        w (.whole b)
+        first (unmade-at m e 0)
+        key (.key (get (.entries m) e))
+        (mut yes) (and (not (.direct m)) (>= first 0))]
+    (when (told-of? b key) (set! yes false))
+    (when yes
+      (for [way (range 1 (len (.ends m)))]
+        (let [u (unmade-at m e way)]
+          (if (< u 0)
+              (set! yes false)
+              (let [x (get (.unmade w) first) y (get (.unmade w) u)]
+                (when (or (!= (.type x) (.type y)) (!= (.box x) (.box y))) (set! yes false))))))
+      (for [o (range 0 (len (.entries m)))] (when (and yes (parted? m e o)) (set! yes false))))
+    yes))
+
+;;; The object `u` made at the end of a way, with the result, if there is one, on the stack as
+;;; the interpreter would have it there.
+(defn make-at! [(m (ptr Meeting)) (way i64) (u i64)] (-> void)
+  (let [b (.b m)
+        f (.f b)
+        was (depth b)]
+    (cir/set-block! f (get (.ends m) way))
+    (when (!= (.result m) (cir/none)) (give! b (.kind m) (cir/use-var! f (.result m))))
+    (objects/make-now! b (.at m) u 0 "ways meet")
+    (set! (.depth (field b kinds)) was)
+    (set! (field m ends) way (edge! b))))
+
+;;; What has to be made is, until nothing more has.
+(defn make! [(m (ptr Meeting))] (-> void)
+  (let [b (.b m)
+        w (.whole b)
+        (mut again) true]
+    (while again
+      (set! again false)
+      (read! m)
+      (for [e (range 0 (len (.entries m)))]
+        (when (and (not again) (and (any-unmade? m e) (or (.direct m) (< (same m e) 0))))
+          (if (one? m e)
+              ; What is in it is one thing or another after that, and so made.
+              (for [way (range 0 (len (.ends m)))]
+                (let [x (get (.unmade w) (unmade-at m e way))]
+                  (for [k (range (.first x) (+ (.first x) (.count x)))]
+                    (when (and (not again) (= (.kind (get (.parts w) k)) bc/OBJECT))
+                      (cir/set-block! (.f b) (get (.ends m) way))
+                      (let [u (unmade-of b (now b bc/OBJECT (cir/use-var! (.f b) (.var (get (.parts w) k)))))]
+                        (when (>= u 0) (make-at! m way u) (set! again true)))))))
+              (for [way (range 0 (len (.ends m)))]
+                (let [u (unmade-at m e way)]
+                  (when (and (not again) (>= u 0)) (make-at! m way u) (set! again true))))))))))
+
+;;; For each entry the object it has after the ways meet, if that is not made: a new one where
+;;; it was different ones.
+(defn unite! [(m (ptr Meeting))] (-> void)
+  (let [b (.b m)
+        f (.f b)
+        w (.whole b)
+        n (len (.ends m))]
+    (for [e (range 0 (len (.entries m)))]
+      (when (any-unmade? m e)
+        (let [u (same m e) (mut is) u]
+          (when (< u 0)
+            (for [o (range 0 e)]
+              (when (alike? m e o) (set! is (.is (get (.entries m) o)))))
+            (when (< is 0)
+              (let [x (get (.unmade w) (unmade-at m e 0))
+                    first (len (.parts w))]
+                (set! is (len (.unmade w)))
+                (for [k (range 0 (.count x))]
+                  (let [(mut q) (get (.parts w) (+ (.first x) k))]
+                    (set! (.var q) (cir/new-var! f (type-of (part-kind q))))
+                    (push! (field w parts) q)))
+                (for [way (range 0 n)]
+                  (let [y (get (.unmade w) (unmade-at m e way))]
+                    (cir/set-block! f (get (.ends m) way))
+                    (for [k (range 0 (.count x))]
+                      (cir/def-var! f (.var (get (.parts w) (+ first k)))
+                                    (now b (.kind (get (.parts w) (+ first k))) (cir/use-var! f (.var (get (.parts w) (+ (.first y) k)))))))))
+                ; The value that stands for it is made where the ways have met.
+                (push! (field w unmade) (Unmade :value (cir/none) :self (cir/new-var! f cop/T-I64) :type (.type x) :site (.key (get (.entries m) e))
+                                                :first first :count (.count x) :box (.box x) :cache (.cache x))))))
+          (let [(mut x) (get (.entries m) e)]
+            (set! (.is x) is)
+            (set! (.new x) (< u 0))
+            (set! (field m entries) e x)))))))
+
+;;; On in `block`, where the ways meet; if more are to come there, it is not `all` of them.
+(defn go-on! [(m (ptr Meeting)) (block u32) (all bool)] (-> void)
+  (let [b (.b m)
+        f (.f b)
+        w (.whole b)]
+    (for [end (.ends m)]
+      (cir/set-block! f end)
+      (cir/br! f block))
+    (if all (enter! f block) (cir/set-block! f block))
+    (for [x (.entries m)]
+      (when (>= (.is x) 0)
+        (let [(mut u) (get (.unmade w) (.is x))]
+          (when (= (.value u) (cir/none))
+            (set! (.value u) (cir/op1! f cop/OP-BITCAST cop/T-I64 (long! b 0) 0 0))
+            (set! (field w unmade) (.is x) u)
+            (is-one-of! b (.value u) (.type u)))
+          (has! b (.var x) u))))))
+;;; Variable `var` has `u`, which is not made.
+(defn has! [(b (ptr Build)) (var u32) (u Unmade)] (-> void)
+  (cir/def-var! (.f b) (.self u) (.value u))
+  (cir/def-var! (.f b) var (.value u)))
+
+;;; Block `block`, where ways that `edges` has the ends of meet before the instruction at
+;;; `bci`, begun: `b` has the slots as they are there. Others come later if a `loop` begins there.
+(defn arrive! [(b (ptr Build)) (bci i64) (block u32) (loop bool)] (-> void)
+  (let [f (.f b)
+        (mut m) (meeting b bci (get (.direct b) bci))
+        (mut kept) 0]
+    (for [i (range 0 (len (.edges b)))]
+      (let [e (get (.edges b) i)]
+        (if (= (.to e) bci)
+            (do (when (not (.sealed (cir/blk f (.block e)))) (cir/seal! f (.block e)))
+                (push! (mut (.ends m)) (.block e)))
+            (do (set! (field b edges) kept e)
+                (set! kept (+ kept 1))))))
+    (while (> (len (.edges b)) kept) (pop! (field b edges)))
+    (when (or loop (> (len (.ends m)) 0)) (slots! (mut m) b bci))
+    (if (= (len (.ends m)) 0)
+        (if loop (cir/set-block! f block) (enter! f block))
+        (settle! (mut m) block (not loop)))
+    (when loop
+      (for [x (.entries m)]
+        (push! (field b carried) (Carried :head bci :var (.var x) :key (.key x) :is (.is x) :varies (.new x)))
+        ; What is in it is made.
+        (when (.new x)
+          (let [u (get (.unmade (.whole b)) (.is x))]
+            (for [k (range (.first u) (+ (.first u) (.count u)))]
+              (let [p (get (.parts (.whole b)) k)]
+                (when (= (.kind p) bc/OBJECT) (push! (field b carried) (Carried :head bci :var (.var p) :key (.key x) :is -1 :varies false)))))))))
+    (free-meeting! (mut m))))
+
+;;; The same in another block that the first goes to, and those round the loop: its head too.
+(defn carry! [(b (ptr Build)) (bci i64)] (-> void)
+  (for [c (.carried b)]
+    (when (and (= (.head c) bci) (>= (.is c) 0)) (has! b (.var c) (get (.unmade (.whole b)) (.is c))))))
+
+;;; What `c` has here, if it is an object that is not made, or -1.
+(defn has [(b (ptr Build)) (c Carried)] (-> i64) (unmade-of b (now b bc/OBJECT (cir/use-var! (.f b) (.var c)))))
+
+;;; Round the loop at `bci` again from here: seen to be with what its head has, or made so.
+(defn around! [(b (ptr Build)) (bci i64)] (-> void)
+  (let [f (.f b)
+        w (.whole b)
+        heap (malloc-allocator)
+        n (len (.carried b))
+        (mut is) (ArrayList::new [i64] heap)
+        (mut vars) (ArrayList::new [u32] heap)
+        (mut values) (ArrayList::new [u32] heap)]
+    ; The head has them made, or what is in them.
+    (for [i (range 0 n)]
+      (let [c (get (.carried b) i)
+            u (if (= (.head c) bci) (has b c) -1)]
+        (when (and (>= u 0) (and (.varies c) (!= u (.is c))))
+          (let [x (get (.unmade w) u)]
+            (for [k (range (.first x) (+ (.first x) (.count x)))]
+              (when (= (.kind (get (.parts w) k)) bc/OBJECT)
+                (objects/real! b bci (cir/use-var! f (.var (get (.parts w) k))))))))))
+    (for [i (range 0 n)]
+      (let [c (get (.carried b) i)]
+        (when (and (= (.head c) bci) (< (.is c) 0))
+          (let [u (has b c)] (when (>= u 0) (objects/make-now! b bci u 0 "round a loop"))))))
+    (for [i (range 0 n)] (push! (mut is) (let [c (get (.carried b) i)] (if (= (.head c) bci) (has b c) -1))))
+    (for [i (range 0 n)]
+      (let [c (get (.carried b) i)
+            u (get is i)]
+        (when (and (= (.head c) bci) (>= (.is c) 0))
+          (cond (< u 0) (tell! b (.key c))
+                (and (!= u (.is c)) (not (.varies c)))
+                  (let [x (get (.unmade w) (.is c)) y (get (.unmade w) u)]
+                    (tell! b (if (and (= (.type x) (.type y)) (= (.box x) (.box y))) (other-every-round (.key c)) (.key c))))
+                (!= u (.is c))
+                  (let [x (get (.unmade w) (.is c)) y (get (.unmade w) u)
+                        (mut yes) (and (= (.type x) (.type y)) (= (.box x) (.box y)))]
+                    ; Whoever has it now has the same one as this after that, and no other does.
+                    (for [o (range 0 n)]
+                      (let [d (get (.carried b) o)]
+                        (when (and (= (.head d) bci) (and (>= (.is d) 0) (!= (= (get is o) u) (= (.is d) (.is c))))) (set! yes false))))
+                    (if yes
+                        (for [k (range 0 (.count x))]
+                          (let [q (get (.parts w) (+ (.first y) k))]
+                            (push! (mut vars) (.var (get (.parts w) (+ (.first x) k))))
+                            (push! (mut values) (now b (.kind q) (cir/use-var! f (.var q))))))
+                        (tell! b (.key c))))
+                :else (do)))))
+    (for [i (range 0 (len vars))] (cir/def-var! f (get vars i) (get values i)))
+    (carry! b bci)
+    (free! (mut is))
+    (free! (mut vars))
+    (free! (mut values))))
+
+;;; Where the ways a call at `at` goes meet, and on there; `result` is what it gives back.
+(defn close! [(b (ptr Build)) (at i64) (j (ptr Joining)) (kind i64) (result u32)] (-> void)
+  (let [next (bc/next-at (code-of b) at)
+        (mut m) (meeting b next (.direct j))]
+    (for [e (.edges j)] (push! (mut (.ends m)) e))
+    (if (= (len (.ends m)) 0)
+        (enter! (.f b) (.block j))
+        (do (set! (.result m) result)
+            (set! (.kind m) kind)
+            (slots! (mut m) b next)
+            (when (= kind bc/OBJECT) (entry! (mut m) result (mixed (site-of b at) 0)))
+            (settle! (mut m) (.block j) true)))
+    (free-meeting! (mut m))))
+
+(defn settle! [(m (ptr Meeting)) (block u32) (all bool)] (-> void)
+  (make! m)
+  (unite! m)
+  (go-on! m block all))

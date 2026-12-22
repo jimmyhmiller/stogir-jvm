@@ -9,7 +9,8 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [enter! Build leaf-call! code-of tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! bound-of unmade-of site-of part-kind Unmade Part within? bounded! HELD IS IN-ARRAY elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call! op2! type-of])
+(import "jvm.telling" :use [say-made])
+(import "jvm.build" :use [enter! Build leaf-call! code-of tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! bound-of unmade-of now site-of part-kind Unmade Part within? bounded! HELD IS IN-ARRAY elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call! op2! type-of])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -250,7 +251,7 @@
 ;;; says if it is not.
 (defn store-element! [(b (ptr Build)) (at i64)] (-> void)
   (let [f (.f b)
-        v (peek b 0 bc/OBJECT)
+        v (real! b at (peek b 0 bc/OBJECT))
         index (peek b 1 bc/INT)
         array (peek b 2 bc/OBJECT)
         p (element-at! b at array index bc/OBJECT)]
@@ -285,7 +286,7 @@
         (do (cond (= op bc/GETSTATIC) (if (= (.constant x) 0)
                                           (give! b (field-kind x) (field-load! b x (object! b (.owner x))))
                                           (give! b (field-kind x) (known-value! b x)))
-                  (= op 179) (let [v (take! b (field-kind x))] (field-store! b x (object! b (.owner x)) v))
+                  (= op 179) (let [v (kept! b at (field-kind x))] (field-store! b x (object! b (.owner x)) v))
                   (= op 180) (do (not-null! b at (peek b 0 bc/OBJECT))
                                  (let [o (take! b bc/OBJECT)
                                        y (link/field-of (.asker b) x (object-of b o))]
@@ -293,11 +294,16 @@
                                                                     (= (.constant y) 0) (field-load! b x o)
                                                                     :else (known-value! b y)))))
                   :else (do (not-null! b at (peek b 1 bc/OBJECT))
-                            (let [v (take! b (field-kind x)) o (take! b bc/OBJECT)]
+                            (let [v (if (< (unmade-of b (peek b 1 bc/OBJECT)) 0) (kept! b at (field-kind x)) (take! b (field-kind x))) o (take! b bc/OBJECT)]
                               (if (>= (unmade-of b o) 0)
                                   (cir/def-var! (.f b) (.var (part b o x)) (as-kept! b (.kind x) v))
                                   (field-store! b x o v)))))
             true))))
+
+;;; The value of `kind` on the stack taken, to be stored where others see it by the instruction at `at`.
+(defn kept! [(b (ptr Build)) (at i64) (kind i64)] (-> u32)
+  (when (= kind bc/OBJECT) (real! b at (peek b 0 bc/OBJECT)))
+  (take! b kind))
 
 ;;; Where the field `x` of `o` is, which was never made.
 (defn part [(b (ptr Build)) (o u32) (x link/Field)] (-> Part)
@@ -461,31 +467,129 @@
 
 ;;; Whether the `new` of a `t` at `at` makes nothing for now, but keeps the fields in variables.
 (defn spared! [(b (ptr Build)) (at i64) (t link/Type)] (-> bool)
-  (let [w (.whole b)
-        f (.f b)
-        a (.asker b)
-        n (if (.spares (.vm b)) (ask/ask a ask/TYPE-FACT (.handle t) 4) -1)
+  (let [n (if (.spares (.vm b)) (ask/ask (.asker b) ask/TYPE-FACT (.handle t) 4) -1)
         site (site-of b at)
         (mut yes) (and (>= n 0) (<= n FIELDS))]
     (for [s (.needed (.vm b))] (when (= s site) (set! yes false)))
-    (when yes
-      ; Stands for it, a value like no other that is dropped if nothing uses it.
-      (let [v (cir/op1! f cop/OP-BITCAST cop/T-I64 (long! b 0) 0 0)
-            first (len (.parts w))]
-        (for [i (range 0 n)]
-          (let [kind (ask/ask a ask/TYPE-FACT (.handle t) (+ 9 (* 2 i)))
-                (mut p) (Part :offset (ask/ask a ask/TYPE-FACT (.handle t) (+ 8 (* 2 i))) :kind kind :var (cir/none))
-                k (part-kind p)]
-            (set! (.var p) (cir/new-var! f (type-of k)))
-            (cir/def-var! f (.var p) (cond (= k bc/INT) (int! b 0)
-                                           (= k bc/FLOAT) (float-bits! b 0)
-                                           (= k bc/DOUBLE) (double-bits! b 0)
-                                           :else (long! b 0)))
-            (push! (field w parts) p)))
-        (push! (field w unmade) (Unmade :value v :type (.handle t) :site site :first first :count n))
-        (is-one-of! b v (.handle t))
-        (give! b bc/OBJECT v)))
+    (when yes (give! b bc/OBJECT (.value (get (.unmade (.whole b)) (unmade! b site t n false)))))
     yes))
+
+;;; An object of class `t` with `n` fields, all 0, that is not made for now: its number.
+(defn unmade! [(b (ptr Build)) (site u64) (t link/Type) (n i64) (box bool)] (-> i64)
+  (let [w (.whole b)
+        f (.f b)
+        a (.asker b)
+        ; Stands for it, a value like no other that is dropped if nothing uses it.
+        v (cir/op1! f cop/OP-BITCAST cop/T-I64 (long! b 0) 0 0)
+        self (cir/new-var! f cop/T-I64)
+        first (len (.parts w))]
+    (for [i (range 0 n)]
+      (let [from (+ 8 (* 3 i))
+            (mut p) (Part :offset (ask/ask a ask/TYPE-FACT (.handle t) from) :kind (ask/ask a ask/TYPE-FACT (.handle t) (+ from 1))
+                          :field (ask/ask a ask/TYPE-FACT (.handle t) (+ from 2)) :var (cir/none))
+            k (part-kind p)]
+        (set! (.var p) (cir/new-var! f (type-of k)))
+        (cir/def-var! f (.var p) (cond (= k bc/INT) (int! b 0)
+                                       (= k bc/FLOAT) (float-bits! b 0)
+                                       (= k bc/DOUBLE) (double-bits! b 0)
+                                       :else (long! b 0)))
+        (push! (field w parts) p)))
+    (cir/def-var! f self v)
+    (push! (field w unmade) (Unmade :value v :self self :type (.handle t) :site site :first first :count n :box box
+                                    :cache (if box (ask/ask a ask/CACHE (.handle t) 0) -1)))
+    (is-one-of! b v (.handle t))
+    (- (len (.unmade w)) 1)))
+
+;;; What the call of a valueOf at `at` gives for `v`, for now not made; or made, if something
+;;; is known to see it.
+(defn box! [(b (ptr Build)) (at i64) (h i64) (v u32)] (-> u32)
+  (let [w (.whole b)
+        site (site-of b at)
+        t (link/type-of-handle (.asker b) (ask/ask (.asker b) ask/BOX h 0))
+        u (unmade! b site t 1 true)
+        x (get (.unmade w) u)
+        (mut needed) (not (.spares (.vm b)))]
+    (cir/def-var! (.f b) (.var (get (.parts w) (.first x))) (as-kept! b (.kind (get (.parts w) (.first x))) v))
+    (for [s (.needed (.vm b))] (when (= s site) (set! needed true)))
+    (when needed (make-now! b at u 0 "needed"))
+    (now b bc/OBJECT (.value x))))
+
+;;; `v`, an object, as something else may see it: made if it was not yet. The instruction at
+;;; `at` has done nothing yet, and what it takes is on the stack.
+(defn real! [(b (ptr Build)) (at i64) (v u32)] (-> u32)
+  (let [is (now b bc/OBJECT v)
+        u (unmade-of b is)]
+    (if (< u 0)
+        is
+        (do (make-now! b at u 0 "seen")
+            (now b bc/OBJECT is)))))
+
+;;; Object `u`, which was not made, made here: first what is in it, `deep` of them so far.
+;;; One that is in itself is not made so, but where its `new` is.
+(const DEEP 16)
+(defn make-now! [(b (ptr Build)) (at i64) (u i64) (deep i64) (why String)] (-> void)
+  (let [w (.whole b)
+        f (.f b)
+        x (get (.unmade w) u)]
+    (say-made b at x why)
+    (if (> deep DEEP)
+        (do (push! (field (.vm b) needed) (.site x)) (do))
+        (do (for [k (range (.first x) (+ (.first x) (.count x)))]
+              (let [q (get (.parts w) k)]
+                (when (= (.kind q) bc/OBJECT)
+                  (let [in (unmade-of b (now b bc/OBJECT (cir/use-var! f (.var q))))]
+                    (when (>= in 0) (make-now! b at in (+ deep 1) "in another"))))))
+            (if (>= (.cache x) 0) (kept-or-made! b at x) (cir/def-var! f (.self x) (made! b at x)))
+            (is-one-of! b (cir/use-var! f (.self x)) (.type x))))))
+
+;;; The one the VM has of that number, if it has one.
+(defn kept-or-made! [(b (ptr Build)) (at i64) (x Unmade)] (-> void)
+  (let [f (.f b)
+        a (.asker b)
+        q (get (.parts (.whole b)) (.first x))
+        v (cir/use-var! f (.var q))
+        long (= (.kind q) bc/LONG)
+        low (if (= (.kind q) 3) 0 -128)
+        from (if long (cir/op2! f cop/OP-SUB cop/T-I64 v (long! b low) 0 0)
+                 (word! b bc/INT (op2! b cop/OP-SUB bc/INT v (int! b low))))
+        there (cir/new-block! f)
+        other (cir/new-block! f)
+        join (cir/new-block! f)]
+    (cir/condbr! f (icmp! b cir/P-ULT from (long! b (ask/ask a ask/LENGTH (.cache x) 0))) there other)
+    (enter! f there)
+    (let [scale (get (.scales (.vm b)) bc/OBJECT)
+          p (cir/op2! f cop/OP-PTRADD cop/T-I64 (object! b (.cache x)) from scale 0)]
+      (cir/def-var! f (.self x) (reference! b p (get (.bases (.vm b)) bc/OBJECT) (elements bc/OBJECT) false)))
+    (cir/br! f join)
+    (enter! f other)
+    (cir/def-var! f (.self x) (made! b at x))
+    (cir/br! f join)
+    (enter! f join)
+    (cir/def-var! f (.self x) (tracked! b (cir/use-var! f (.self x))))))
+
+;;; A new one, with what is in its fields.
+(defn made! [(b (ptr Build)) (at i64) (x Unmade)] (-> u32)
+  (let [f (.f b)
+        t (link/type-of-handle (.asker b) (.type x))
+        klass [(long! b (.klass t))]
+        m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)]
+    (clear! b (.object m) t)
+    (let [o (done! b m)]
+      (for [k (range (.first x) (+ (.first x) (.count x)))]
+        (let [q (get (.parts (.whole b)) k)
+              v (now b (.kind q) (cir/use-var! f (.var q)))
+              shift (.oop-shift (.vm b))
+              bytes (if (< shift 0) 8 4)]
+          ; It is new, so no collector need be told what is in it.
+          (cond (not (= (.kind q) bc/OBJECT))
+                  (field-store! b (link/Field :known true :handle (.field q) :offset (.offset q) :kind (.kind q) :volatile false :final false :referent false
+                                              :owner -1 :constant 0 :value 0) o v)
+                (null? b v) (do)
+                :else (do (certified! b (cir/store-mem! f o (if (< shift 0) v (narrowed! b v shift (.oop-base (.vm b)))) (.offset q) bytes)
+                                      (field-group (.field q)) bytes WRITES)
+                          (do)))))
+      (publish! b)
+      o)))
 
 ;;; An array longer than this, or whose length is negative, the VM makes.
 (const LONGEST 65536)
@@ -599,6 +703,8 @@
         (enter! f next)
         (cir/def-var! f i (cir/addi! f (cir/use-var! f i) 1))
         (cir/br! f head)
+        ; Those are all the ways there: what a slot had before is what it has after.
+        (cir/seal! f head)
         (enter! f found)
         (cir/store-mem! f k of cache 8)
         (cir/def-var! f r yes)

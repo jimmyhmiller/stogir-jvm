@@ -52,8 +52,49 @@
 ;;; in them, and makes it then. That nothing else is done with it shows once the function is
 ;;; built: nothing is left that uses the value. If something is, it is built again with
 ;;; that one made.
-(defstruct Unmade [(value u32) (type i64) (site u64) (first i64) (count i64)])
-(defstruct Part [(offset i64) (kind i64) (var u32)])
+;;;
+;;; Where something else is to see it, such as a store of it, it is made then and there
+;;; (objects/make-now!): the variable `self` is what it is now, that value until then and after
+;;; that the object. So whoever reads a slot asks `now` what it has. Where ways meet that have
+;;; it one way and the other, or have different ones, see joins.coil.
+;;;
+;;; What valueOf gives is a `box`: which object that is is for the VM to say, and `cache` is
+;;; the array of those it has, by its handle, or -1.
+(defstruct Unmade [(value u32) (self u32) (type i64) (site u64) (first i64) (count i64) (box bool) (cache i64)])
+(defstruct Part [(offset i64) (kind i64) (field i64) (var u32)])
+
+;;; Where the ways a call goes meet; none yet if none goes on. And the class, no other, of
+;;; the object that is given back there, or -1 if that is not known. A way that may have
+;;; objects that were not made ends in an empty block, one of `edges`, that is written
+;;; once all are there (joins.coil); `direct` is whether another goes there straight.
+(defstruct Joining [(block u32) (type i64) (edges (ArrayList u32)) (direct bool)])
+(defn joining [] (-> Joining) (Joining :block (cir/none) :type -1 :edges (ArrayList::new [u32] (malloc-allocator)) :direct false))
+
+;;; Such a block to `to`, which other ways may come to as well.
+(defstruct Edge [(block u32) (to i64)])
+
+;;; What is taken to be so at the head of the loop at bci `head` whenever it is gone round:
+;;; variable `var` has the object `is` that is not made, by its number, or if that is -1 any
+;;; that is. If it `varies` it is another every round, and only its fields are carried.
+;;; Whether it is so is seen on each way round (joins/around!); if not, `key` is what is told
+;;; to the next building of the method.
+(defstruct Carried [(head i64) (var u32) (key u64) (is i64) (varies bool)])
+
+;;; Whether what is built now ends its ways so.
+(defn defers? [(b (ptr Build))] (-> bool) (> (len (.unmade (.whole b))) 0))
+(defn edge! [(b (ptr Build))] (-> u32)
+  (let [e (cir/new-block! (.f b))]
+    (cir/br! (.f b) e)
+    (cir/seal! (.f b) e)
+    e))
+
+(defn meet! [(b (ptr Build)) (m (ptr Joining)) (result u32) (v u32)] (-> void)
+  (when (= (.block m) (cir/none)) (set! (.block m) (cir/new-block! (.f b))))
+  (when (!= v (cir/none)) (cir/def-var! (.f b) result v))
+  (if (defers? b)
+      (push! (field m edges) (edge! b))
+      (do (set! (.direct m) true)
+          (cir/br! (.f b) (.block m)))))
 
 ;;; One of those that a Poll has to tell of, and from where in `slots` on what is in it is.
 (defstruct Told [(unmade i64) (first i64)])
@@ -178,7 +219,7 @@
    (caller (ptr Build))            ; null of the one asked for
    (call-at i64)                   ; the instruction of the caller's that calls this one
    (size i64)                      ; how many bytes of bytecode it has with what is inlined in it, as inlining/cost has it
-   (after u32)                     ; where it goes on, once this returned; the result is in `result`
+   (joins (ptr Joining))           ; where it goes on, once this returned; the result is in `result`
    (result u32)
    (receiver u32)                  ; the receiver, which is not null; none if there is none
    (given (ArrayList u32))         ; by slot, the argument that is there all the while; none if it is not so
@@ -198,6 +239,10 @@
    (leaves (ArrayList u32))        ; and the block that leaves from there; none if there is none
    (holding (ArrayList bool))      ; and whether a method was inlined in it that has a loop
    (unwritten (ArrayList Unwritten))  ; blocks made, to be written once the one being written ends
+   (edges (ArrayList Edge))        ; and once the block they go to is begun
+   (direct (ArrayList bool))       ; by bci, whether something goes straight to the block there
+   (begun (ArrayList bool))        ; and whether that is being written, or is: who goes there now goes round a loop
+   (carried (ArrayList Carried))
    (vars (ArrayList u32))          ; by slot and kind
    (kinds bc/Kinds)
    (work (ArrayList i64))])        ; blocks to be compiled
@@ -271,16 +316,16 @@
   (when (< (depth b) 0) (panic "the stack is emptier than the bytecode says"))
   (let [s (top b)]
     (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
-    (cir/use-var! (.f b) (var-of b s kind))))
+    (now b kind (cir/use-var! (.f b) (var-of b s kind)))))
 
 (defn drop! [(b (ptr Build))] (-> void) (set! (.depth (field b kinds)) (- (depth b) 1)))
 
 (defn load [(b (ptr Build)) (i i64) (kind i64)] (-> u32)
   (when (!= (kind-at b i) kind) (panic "local {} has kind {} where one of kind {} is used" i (kind-at b i) kind))
   ; What is always there is so in a loop as well, all of whose rounds are not known yet.
-  (if (and (< i (len (.given b))) (!= (get (.given b) i) (cir/none)))
-      (get (.given b) i)
-      (cir/use-var! (.f b) (var-of b i kind))))
+  (now b kind (if (and (< i (len (.given b))) (!= (get (.given b) i) (cir/none)))
+                  (get (.given b) i)
+                  (cir/use-var! (.f b) (var-of b i kind)))))
 
 (defn store! [(b (ptr Build)) (i i64) (kind i64) (v u32)] (-> void)
   (cir/def-var! (.f b) (var-of b i kind) v)
@@ -316,7 +361,7 @@
       (when (= (kind-at b s) bc/HALF) (set! s (- s 1)))
       (set! k (+ k 1)))
     (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
-    (cir/use-var! (.f b) (var-of b s kind))))
+    (now b kind (cir/use-var! (.f b) (var-of b s kind)))))
 
 ;;; ---- values -------------------------------------------------------------------------------
 
@@ -572,8 +617,9 @@
       (push! (mut args) (.place (get (.locks b) k))))))
 
 ;;; `v`, of kind `k`, as the next of the slots; what is in it, if it was never made, later.
-(defn show-value! [(b (ptr Build)) (k i64) (v u32) (args (mut (ArrayList u32)))] (-> void)
+(defn show-value! [(b (ptr Build)) (k i64) (was u32) (args (mut (ArrayList u32)))] (-> void)
   (let [w (.whole b)
+        v (now b k was)
         u (if (= k bc/OBJECT) (unmade-of b v) -1)]
     (push! (field w slots) (Slot :kind (cast u8 k) :shown (< u 0) :unmade u))
     (if (< u 0)
@@ -609,6 +655,12 @@
         (let [r (cir/resolve (.f b) v) (mut found) -1]
           (for [i (range 0 (len all))] (when (= (.value (get all i)) r) (set! found i)))
           found))))
+
+;;; `v`, of kind `k`, as it is here: of an object that was not made at first, the object if it
+;;; has been since.
+(defn now [(b (ptr Build)) (k i64) (v u32)] (-> u32)
+  (let [u (if (= k bc/OBJECT) (unmade-of b v) -1)]
+    (if (< u 0) v (cir/use-var! (.f b) (.self (get (.unmade (.whole b)) u))))))
 
 ;;; The instruction at `at`, told from the same one inlined elsewhere.
 (defn site-of [(b (ptr Build)) (at i64)] (-> u64)

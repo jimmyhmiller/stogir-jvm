@@ -13,7 +13,8 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.build" :use [Build Stop JAVA STATIC SPECIAL VIRTUAL INTERFACE KNOWN NOTHING RETURNED bounded! code-of decline! type-of tracked! give! take! peek op1! word! object!
-                          not-null! trap! stop! live-at])
+                          not-null! trap! stop! live-at unmade-of depth now])
+(import "jvm.objects" :as objects)
 
 ;;; Where argument `i` of `arguments` goes: the ints and the floating ones each in
 ;;; their registers; those there is no register left for on the stack, a word each.
@@ -64,6 +65,26 @@
         n (if (= (.appendix (.callee s)) -1) (len (.kinds s)) (- (len (.kinds s)) 1))]
     (for [i (range 0 n)] (take! b (cast i64 (get (.kinds s) (- n (+ i 1))))))))
 
+;;; `v`, one of the call's values, made if it was not yet: what is called sees it. As that may
+;;; stop here, the arguments are on the stack still for as long: nothing of the call is done.
+(defn seen! [(b (ptr Build)) (s (ptr Site)) (k i64) (v u32)] (-> u32)
+  (let [is (now b k v)]
+    (if (or (!= k bc/OBJECT) (< (unmade-of b is) 0))
+        is
+        (let [was (args-back! b s)
+              made (objects/real! b (.at s) is)]
+          (set! (.depth (field b kinds)) was)
+          made))))
+;;; The arguments on the stack again, where they still are; how deep it was without.
+(defn args-back! [(b (ptr Build)) (site (ptr Site))] (-> i64)
+  (let [s (itself site)
+        n (if (= (.appendix (.callee s)) -1) (len (.kinds s)) (- (len (.kinds s)) 1))
+        was (depth b)
+        (mut all) was]
+    (for [i (range 0 n)] (set! all (+ all (bc/slots (cast i64 (get (.kinds s) i))))))
+    (set! (.depth (field b kinds)) all)
+    was))
+
 ;;; The method `h` that `s` is of called: what it returns, none if nothing. If that is not
 ;;; the method the instruction names, HotSpot could not tell which it is from there.
 (defn call! [(b (ptr Build)) (s (ptr Site)) (h i64)] (-> u32)
@@ -80,7 +101,7 @@
     (for [i (range 0 (len (.kinds s)))]
       (let [k (cast i64 (get (.kinds s) i))
             place (place-of (slice (.kinds s)) i)
-            v (word! b k (get (.values s) i))]
+            v (word! b k (seen! b s k (get (.values s) i)))]
         (push! (mut values) (if (cir/af-stacked? place) (as-word! b k v) v))
         (push! (mut registers) place)))
     (if (= how KNOWN)
@@ -97,11 +118,3 @@
       (free! (mut registers))
       (free! (mut code))
       (cond (= k bc/VOID) (cir/none) (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (bounded! b (tracked! b v) handle RETURNED) :else v))))
-
-;;; Where the ways a call goes meet; none yet if none goes on. And the class, no other, of
-;;; the object that is given back there, or -1 if that is not known.
-(defstruct Joining [(block u32) (type i64)])
-(defn meet! [(b (ptr Build)) (m (mut Joining)) (result u32) (v u32)] (-> void)
-  (when (= (.block m) (cir/none)) (set! (.block m) (cir/new-block! (.f b))))
-  (when (!= v (cir/none)) (cir/def-var! (.f b) result v))
-  (cir/br! (.f b) (.block m)))

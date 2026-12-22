@@ -3,13 +3,13 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as p)
-(import "coil.cc" :as cc)
 (import "coil.string" :use [format])
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :use [Site])
 (import "jvm.build" :use [Build inlined? code-of class-of bound-of rare?])
+(import "jvm.telling" :use [told? say])
 (import "native-backend.jit.loops" :as loops)
 
 ;;; A method a call may go to, if the receiver's class is `klass`, or whatever it is if
@@ -66,7 +66,7 @@
                       (and (> (len ways) 0) (>= (.share (get ways 0)) MOST)) (while (> (len ways) 1) (pop! (mut ways)))
                       (< told-of MOST) (clear! (mut ways))
                       :else (do))
-                (when (and (told?) (= (len ways) 0))
+                (when (and (told? c"STOGIR_JVM_INLINING") (= (len ways) 0))
                   (say b (.at s) "called by its class" (.handle c)
                        (format (malloc-allocator) "{} classes, {} of 1000 others; the first is {} of 1000" n others (ask/ask a ask/RECEIVER m (+ (* 256 (.at s)) 3)))))))))
     (Plan :ways ways :rest rest)))
@@ -112,25 +112,11 @@
 ;;; Whether `method`, called at `at` in `b` by `share` of a thousand calls there, is inlined.
 (defn inlined-there? [(b (ptr Build)) (at i64) (method i64) (share i64)] (-> bool)
   (let [yes (worth? b at method share)]
-    (when (told?)
+    (when (told? c"STOGIR_JVM_INLINING")
       (say b at (if yes "inlined" "called") method
            (format (malloc-allocator) "{} bytes, run {} times in {}; {} so far, {} deep, {} the same"
                    (ask/ask (.asker b) ask/CALLEE-FACT method 3) (executions b at) (entries b) (.size b) (deep b) (times b method))))
     yes))
-
-;;; STOGIR_JVM_INLINING: say of each call what is done, and by what.
-(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
-(defn told? [] (-> bool) (!= (p/cast u64 (getenv c"STOGIR_JVM_INLINING")) 0))
-(defn say [(b (ptr Build)) (at i64) (what String) (method i64) (why String)] (-> void)
-  (let [a (.asker b)
-        (mut callee) (ask/bytes a ask/NAME method)
-        (mut caller) (ask/bytes a ask/NAME (.handle (.method b)))
-        (mut root) (ask/bytes a ask/NAME 0)]
-    (ask/say a (format (malloc-allocator) "inlining: {} | {} @ {} | {} {} | {}" (text-of (slice root)) (text-of (slice caller)) at what (text-of (slice callee)) why))
-    (free! (mut callee))
-    (free! (mut caller))
-    (free! (mut root))))
-(defn text-of [(b (slice u8))] (-> String) (cast String b))
 
 ;;; What inlining `method` takes of LIMIT: what is there to be seen through, or is to be
 ;;; inlined always, next to nothing, or the calls by a few method handles would take it all.

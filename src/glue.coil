@@ -34,6 +34,7 @@
 (import "jvm.inlining" :as inlining)
 (import "jvm.intrinsics" :as intrinsics)
 (import "jvm.stubs" :as stubs)
+(import "jvm.telling" :as telling)
 (import "jvm.build" :as build)
 (import "jvm.compile" :as compile)
 
@@ -299,6 +300,7 @@
           (push! (mut words) (p/cast u64 rescue))
           (push! (mut words) (cast u64 (+ 8 (* 8 n))))
           (push! (mut words) (cast u64 count))
+          (push! (mut words) (cast u64 (before-traps b table body (len code))))
           (stubs/code-words! (mut words) (slice code))
           (for [_ (range 0 (+ 1 n))] (push! (mut words) 0))
           (push! (mut words) (cast u64 n))
@@ -310,6 +312,16 @@
           (free! (mut sites))
           (free! (mut leaves))
           words)))))
+
+;;; How much of the code, `all` bytes, comes before the first trap. Traps are cold, and what is
+;;; cold is put last: this is about how much there is that runs.
+(defn before-traps [(b (ptr build/Build)) (table (ptr maps/Table)) (body i64) (all i64)] (-> i64)
+  (let [(mut first) all]
+    (for [s (.sites table)]
+      (let [poll (get (.polls (.whole b)) (cast i64 (.site s)))]
+        (when (and (= (.kind poll) build/TRAP) (= (cast i64 (.ty (cir/val (.f b) (.call poll)))) cop/T-VOID))
+          (set! first (min first (+ body (.at s)))))))
+    first))
 
 ;;; How far the stack pointer moves. The record of the caller's frame register and return
 ;;; address is at the very top of the frame, as HotSpot walks frames.
@@ -388,6 +400,7 @@
         (for [i (range (.told poll) (+ (.told poll) (.tells poll)))]
           (let [u (get (.unmade (.whole b)) (.unmade (get (.told (.whole b)) i)))]
             (push! (mut sites) (cast u64 (.type u)))
+            (push! (mut sites) (if (.box u) 1 0))
             (push! (mut sites) (cast u64 (.count u)))))
         (push! (mut sites) (cast u64 (.frames poll)))
         (for [n (range (.first poll) (+ (.first poll) (.frames poll)))]
@@ -506,7 +519,7 @@
               words)))))
 
 ;;; How often a method is built before every object in it is made.
-(const BUILDS 5)
+(const BUILDS 10)
 
 ;;; The method compiled, with others inlined or without; 0 if it is declined.
 (defn attempt! [(c (ptr Compiler)) (a (ptr ask/Asker)) (vm Vm) (what (ptr build/Vm)) (bci i64) (inlining bool)] (-> u64)
@@ -528,6 +541,7 @@
 (defn once! [(c (ptr Compiler)) (a (ptr ask/Asker)) (vm Vm) (what (ptr build/Vm)) (bci i64) (inlining bool)] (-> u64)
   (let [(mut m) (method/method-of a 0)
         (mut func) (cir/Func::new)
+        known (len (.needed what))
         f (p/cast (ptr cir/Func) (mut func))
         (mut w) (build/whole inlining)
         (mut b) (build! c a f (mut m) what (mut w) 0)
@@ -536,9 +550,10 @@
                      (barrier! (mut b) vm (.here c))
                      (compile/body! (mut b)))
                  (from-loop! c a (mut b) vm bci))
-        r (if (not made)
-              (do (ask/named a ask/DECLINE (.reason w)) 0)
-              (finish! c a (mut b) vm (!= bci -1)))]
+        r (cond (not made) (do (ask/named a ask/DECLINE (.reason w)) (: 0 u64))
+                ; Something was taken to be so that is not: it is built again.
+                (> (len (.needed what)) known) (: 0 u64)
+                :else (finish! c a (mut b) vm (!= bci -1)))]
     (compile/free-build! (mut b))
     (build/free-whole! (mut w))
     (cir/func-free! f)
@@ -587,6 +602,7 @@
     (for [u (.unmade (.whole b))]
       (when (not (cir/dead? (.f b) (.value u)))
         (push! (field (.vm b) needed) (.site u))
+        (telling/say-used b u)
         (set! any true)))
     any))
 

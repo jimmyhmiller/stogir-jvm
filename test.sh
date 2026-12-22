@@ -21,10 +21,11 @@ arguments() {
         Known) echo 40000;;
         Ways) echo 60000;;
         Spared) echo 40000;;
+        Boxes) echo 30000;;
     esac
 }
 names=("$@")
-[[ ${#names[@]} -gt 0 ]] || names=(Arrays Kernels Rounds Objects Locks Handles Known Below Refers Sites Ways Spared)
+[[ ${#names[@]} -gt 0 ]] || names=(Arrays Kernels Rounds Objects Locks Handles Known Below Refers Sites Ways Spared Boxes)
 extra=(-Xmx64m); [[ -n ${COMPILE_ALL:-} ]] && extra=(-Xmx256m -Xcomp)
 bad=0
 for name in "${names[@]}"; do

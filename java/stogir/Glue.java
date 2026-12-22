@@ -149,11 +149,11 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
-        static final int CODE = 1, SIGNATURE = 2, NAME = 3;
+        static final int CODE = 1, SIGNATURE = 2, NAME = 3, TYPE_NAME = 4;
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7, INTRINSIC = 8, OFFSET = 9;
 
         public long ask(int what, long a, long b) {
@@ -379,11 +379,11 @@ public final class Glue extends JVMCIServiceLocator {
                         // nothing else sees it; else -1. The VM itself knows threads and references.
                         case 4: return t.hasFinalizer() || known(Thread.class).isAssignableFrom(t) || known(java.lang.ref.Reference.class).isAssignableFrom(t)
                             || known(ClassLoader.class).isAssignableFrom(t) ? -1 : t.getInstanceFields(true).length;
-                        // Of each where it is, and its kind.
+                        // Of each where it is, its kind, and it.
                         default: {
                             if (b < 8) throw new IllegalArgumentException("no fact " + b + " of a type");
-                            HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) t.getInstanceFields(true)[(int) (b - 8) / 2];
-                            return (b & 1) == 0 ? f.getOffset() : f.getJavaKind().ordinal();
+                            HotSpotResolvedJavaField f = (HotSpotResolvedJavaField) t.getInstanceFields(true)[(int) (b - 8) / 3];
+                            return (b - 8) % 3 == 0 ? f.getOffset() : (b - 8) % 3 == 1 ? f.getJavaKind().ordinal() : handle(f);
                         }
                     }
                 }
@@ -409,6 +409,21 @@ public final class Glue extends JVMCIServiceLocator {
                     JavaConstant c = reflection().readFieldValue(f, o);
                     return c == null || (!f.isFinal() && c.isDefaultForKind()) ? -1 : handle(c);
                 }
+                // The class of which method a, a valueOf, gives an object.
+                case BOX: return handle(method(a).getDeclaringClass());
+                // The array of the objects of class a that valueOf always gives the same of, or -1.
+                case CACHE: {
+                    String name = ((ResolvedJavaType) handles.get((int) a)).toJavaName(), last = name.substring(name.lastIndexOf('.') + 1);
+                    if (last.equals("Float") || last.equals("Double")) return -1;
+                    ResolvedJavaType t;
+                    try { t = known(Class.forName(name + "$" + last + "Cache")); }
+                    catch (ClassNotFoundException e) { throw new IllegalStateException("no cache of " + name, e); }
+                    for (jdk.vm.ci.meta.ResolvedJavaField f : t.getStaticFields())
+                        if (f.getName().equals("cache")) return handle(reflection().readFieldValue(f, null));
+                    throw new IllegalStateException("no cache in " + t);
+                }
+                // How long the array a is.
+                case LENGTH: return reflection().readArrayLength((JavaConstant) handles.get((int) a));
                 // The int that is element b of the array a now.
                 case HELD_ELEMENT: return reflection().readArrayElement((JavaConstant) handles.get((int) a), (int) b).asInt();
                 // Of such a value (b 0) whether it is a number (1), null (2) or an object (3); (1) its bits.
@@ -527,6 +542,7 @@ public final class Glue extends JVMCIServiceLocator {
             switch (what) {
                 case CODE: return method(a).getCode();
                 case SIGNATURE: return method(a).getSignature().toMethodDescriptor().getBytes(StandardCharsets.UTF_8);
+                case TYPE_NAME: return ((ResolvedJavaType) handles.get((int) a)).toJavaName().getBytes(StandardCharsets.UTF_8);
                 case NAME: return method(a).format("%H.%n(%P)").getBytes(StandardCharsets.UTF_8);
                 default: throw new IllegalArgumentException("no question " + what);
             }
@@ -575,7 +591,7 @@ public final class Glue extends JVMCIServiceLocator {
 
         // ---- what is installed -----------------------------------------------------------
         // In words (src/out.coil): the code's size, the frame's, where in it the deopt
-        // rescue slot is (-1 for none), the data section's size, how many sites; the
+        // rescue slot is (-1 for none), the data section's size, how many sites, how much of the code is before its traps; the
         // code and the data, eight bytes to a word; then sites, each a kind and its pc.
         // After the data, which references go in it: how many, then each its handle and where.
         static final int MARK = 1, DATA = 3, SAFEPOINT = 4, CALL = 6;
@@ -586,7 +602,7 @@ public final class Glue extends JVMCIServiceLocator {
         void install(long[] made) {
             w = made;
             at = 0;
-            int codeSize = (int) next(), frameSize = (int) next(), rescue = (int) next(), dataSize = (int) next(), sites = (int) next();
+            int codeSize = (int) next(), frameSize = (int) next(), rescue = (int) next(), dataSize = (int) next(), sites = (int) next(), running = (int) next();
             byte[] code = bytesOf(codeSize);
             byte[] data = bytesOf(dataSize);
             List<Site> all = new ArrayList<>();
@@ -645,11 +661,11 @@ public final class Glue extends JVMCIServiceLocator {
                 request.getJvmciEnv(), false);
             jdk.vm.ci.code.InstalledCode there = runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
             // Not that of a loop: calls do not go there.
-            if (request.getEntryBCI() < 0) sizes.put(m, code.length);
+            if (request.getEntryBCI() < 0) sizes.put(m, running);
             if (dump != null) placed(dump, m, there.getStart(), code.length);
         }
 
-        /** How many bytes each method's own code is, for as long as the class is there. */
+        /** How many bytes each method's own code is but for its traps, for as long as the class is there. */
         static final java.util.Map<HotSpotResolvedJavaMethod, Integer> sizes = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
         /** For tools/hot.py: where each method's code is, and its file. */
@@ -701,7 +717,7 @@ public final class Glue extends JVMCIServiceLocator {
             unmade = new VirtualObject[(int) next()];
             int[] parts = new int[unmade.length];
             for (int i = 0; i < unmade.length; i++) {
-                unmade[i] = VirtualObject.get((ResolvedJavaType) handles.get((int) next()), i);
+                unmade[i] = VirtualObject.get((ResolvedJavaType) handles.get((int) next()), i, next() != 0);
                 parts[i] = (int) next();
             }
             int frames = (int) next();
