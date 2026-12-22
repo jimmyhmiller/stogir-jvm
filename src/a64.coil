@@ -173,9 +173,9 @@
 
 ;;; Where such code, now that it ends at `end`, has the call itself, and the class before it. (It
 ;;; may have to be moved a little to be where HotSpot can write it.)
-(defstruct Placed [(call i64) (cache i64)])
+(defstruct Placed [(call i64) (cache i64) (returns i64)])
 (defn place-call! [(code (mut (ArrayList u8))) (end i64) (by-class bool) (known bool)] (-> Placed)
-  (Placed :call (- end 16) :cache (- end 28)))
+  (Placed :call (- end 16) :cache (- end 28) :returns (- end 12)))
 
 ;;; The nmethod entry barrier: when the guard in the code is not the thread's, a stub of
 ;;; HotSpot's decides whether the code may be entered. HotSpot finds the guard by the load of
@@ -215,11 +215,16 @@
 ;;; What goes before it if `verify!` does not.
 (defn before-front! [(code (mut (ArrayList u8)))] (-> void) (do))
 
-;;; An exception that comes out of a call: where, and it, into the thread, and on to `to`.
-(defn thrown! [(code (mut (ArrayList u8))) (pc i64) (exception i64) (to u64)] (-> void)
-  (store! (mut code) (: 3 u32) THREAD pc)
-  (store! (mut code) (: 0 u32) THREAD exception)
-  (go! (mut code) to))
+;;; Last in a call that exceptions are caught of: none came. Else THROWN is what did, and the
+;;; code goes on after this, too.
+(const THROWN (: 1 u32))
+(const NONE-THROWN 4)
+(defn none-thrown! [(out (mut (ArrayList u8)))] (-> void) (mov! (mut out) THROWN ZR))
+;;; Exception out of the thread into register `r`.
+(defn take-thrown! [(out (mut (ArrayList u8))) (r u32) (pc i64) (exception i64)] (-> void)
+  (load! (mut out) r THREAD exception)
+  (store! (mut out) ZR THREAD exception)
+  (store! (mut out) ZR THREAD pc))
 ;;; Out of a method with an exception: its frame of `frame` bytes away, and on to `to`.
 (defn leave-method! [(code (mut (ArrayList u8))) (frame i64) (to u64)] (-> void)
   (drop! (mut code) (- frame 16))
@@ -264,6 +269,31 @@
   (word! (mut out) (: 0xA8C103FE u32))                         ; ldp x30, x0, [sp], #16
   (mov! (mut out) (: 3 u32) LR)
   (br! (mut out) (: 1 u32)))
+
+;;; Exception x0 that comes out of the call that returns to x3, in a method that may have
+;;; something for it: both into the thread, and on to where the VM, by `entry`, says.
+(defn caught! [(out (mut (ArrayList u8))) (t Anchor) (at-pc i64) (exception i64) (entry u64)] (-> i64)
+  (store! (mut out) (: 3 u32) THREAD at-pc)
+  (store! (mut out) (: 0 u32) THREAD exception)
+  (mov! (mut out) LR (: 3 u32))                                ; as if called from there
+  (enter! (mut out))
+  (store! (mut out) FP THREAD (.fp t))
+  (let [at (len out)]
+    (word! (mut out) (: 0 u32))                                ; adr x10, where it returns to
+    (store! (mut out) (: 10 u32) THREAD (.pc t))
+    (mov-sp! (mut out) (: 10 u32) SP)
+    (store! (mut out) (: 10 u32) THREAD (.sp t))
+    (mov! (mut out) (: 0 u32) THREAD)
+    (address! (mut out) (: 9 u32) entry)
+    (blr! (mut out) (: 9 u32))
+    (let [returns (len out)]
+      (set-word! (mut out) at (| (near-address (: 10 u32)) (<< (cast u32 (/ (- returns at) 4)) 5)))
+      (store! (mut out) ZR THREAD (.sp t))
+      (store! (mut out) ZR THREAD (.fp t))
+      (store! (mut out) ZR THREAD (.pc t))
+      (leave! (mut out))
+      (br! (mut out) (: 0 u32))
+      returns)))
 
 ;;; A call of x9, which takes the thread and x1 on, may stop the thread and move objects,
 ;;; and leaves an object in the thread: that in x0. An exception it leaves instead goes

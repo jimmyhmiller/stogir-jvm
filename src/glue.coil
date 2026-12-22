@@ -91,7 +91,7 @@
 ;;; What the VM has that the code uses, looked up once a compile.
 (defstruct Vm
   [(polling-page i64) (disarmed i64) (barrier u64) (deopt u64) (deopt-thrown u64) (bang i64)
-   (exception i64) (exception-pc i64) (unwind u64) (klass-offset i64) (klass-shift i64) (klass-base i64) (miss u64)
+   (exception i64) (exception-pc i64) (unwind u64) (caught u64) (klass-offset i64) (klass-shift i64) (klass-base i64) (miss u64)
    (unverified i64) (loop-entry i64) (static i64) (special i64) (known i64) (virtual i64) (interface i64)
    (verified i64) (frame-complete i64) (barrier-patch i64) (poll i64) (exceptions i64) (deopt-entry i64) (handles-entry i64)])
 
@@ -108,7 +108,7 @@
         :bang (* pages size)
         :exception (ask/needed a ask/FIELD "JavaThread::_exception_oop")
         :exception-pc (ask/needed a ask/FIELD "JavaThread::_exception_pc")
-        :unwind (.unwind made)
+        :unwind (.unwind made) :caught (.caught made)
         :klass-offset (ask/needed a ask/FIELD "oopDesc::_metadata._klass")
         :klass-shift (if (= (ask/needed a ask/FLAG "UseCompressedClassPointers") 1) (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_klass_shift") -1)
         :klass-base (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_narrow_klass_base")
@@ -148,7 +148,7 @@
               :null-trap (ask/ask a ask/TRAP 1 0) :range-trap (ask/ask a ask/TRAP 2 0)
               :zero-trap (ask/ask a ask/TRAP 11 0) :cast-trap (ask/ask a ask/TRAP 3 0) :store-trap (ask/ask a ask/TRAP 4 0)
               :other-trap (ask/ask a ask/TRAP inlining/TYPE-CHECKED 2)
-              :thrown-trap (ask/ask a ask/TRAP 8 0) :unresolved-trap (ask/ask a ask/TRAP 9 2)
+              :thrown-trap (ask/ask a ask/TRAP build/NOT-COMPILED 0) :unseen-trap (ask/ask a ask/TRAP build/NOT-COMPILED 2) :unresolved-trap (ask/ask a ask/TRAP 9 2)
               :never-trap (ask/ask a ask/TRAP compile/UNREACHED 2)
               ; LoopLimitCheck; and once that came, no more.
               :loop-trap (if (> (ask/ask a ask/LEFT 0 13) 0) 0 (ask/ask a ask/TRAP 13 2))
@@ -231,7 +231,12 @@
 (const MARK 1)
 (const DATA 3)
 (const SAFEPOINT 4)
+(const HANDLER 5)
 (const CALL 6)
+
+;;; Where a call that exceptions may come out of returns to, where it ends, and what
+;;; becomes of them (build.coil, LANDS ...).
+(defstruct Landing [(returns i64) (end i64) (lands i64)])
 
 ;;; Code made by Stogir from what it compiled, with HotSpot's own around it, as the glue
 ;;; reads it (Request.install). The data section has the barrier's guard first, then from
@@ -275,18 +280,21 @@
       (for [i (range 0 (/ (len data-sites) 2))]
         (site! (mut sites) (mut count) DATA (get data-sites (* 2 i)) (get data-sites (+ (* 2 i) 1))))
       (free! (mut data-sites))
-      (let [rescue (calls! b vm table body (mut code) (mut sites) (mut count))]
+      (let [(mut landings) (ArrayList::new [Landing] heap)
+            rescue (calls! b vm table body (mut code) (mut sites) (mut count) (mut landings))]
         ; The back: where HotSpot sends an exception that comes out of a call, and one the
-        ; method throws itself: out of here, or if something here may catch it, to the
-        ; interpreter; and where a frame it has taken the code away from goes back to.
+        ; method throws itself: out of here, or if something here may catch it, to where the
+        ; VM finds it is to go; and where a frame it has taken the code away from goes back to.
         (cpu/align! (mut code) 8)
         (when (.catches (.whole b))
           (site! (mut sites) (mut count) MARK (len code) (.exceptions vm))
-          (cpu/thrown! (mut code) (.exception-pc vm) (.exception vm) (.deopt-thrown vm)))
-        (when (or (> (len leaves) 0) (not (.catches (.whole b))))
+          (cpu/go! (mut code) (.caught vm))
+          (land! vm (mut code) (slice landings) (mut sites) (mut count)))
+        (when (or (> (len leaves) 0) (or (not (.catches (.whole b))) (any-leaves? (slice landings))))
           (when (not (.catches (.whole b))) (site! (mut sites) (mut count) MARK (len code) (.exceptions vm)))
           (for [at leaves] (cpu/aim-jump! (mut code) at (len code)))
           (cpu/leave-method! (mut code) frame (.unwind vm)))
+        (free! (mut landings))
         (site! (mut sites) (mut count) MARK (len code) (.deopt-entry vm))
         (cpu/taken-away! (mut code) (.deopt vm))
         ; HotSpot wants another for the calls of method handles.
@@ -372,19 +380,45 @@
         (when (= at (: 0 u64)) (panic "compiled Java code calls symbol {}, which has no address" named))
         at)))
 
+;;; Where exceptions out of each of `landings` go, for those that the VM is told of: back to
+;;; the end of the call with the exception; to the interpreter, which has it from the thread;
+;;; or, last, out of the method, by what comes next.
+(defn land! [(vm Vm) (code (mut (ArrayList u8))) (landings (slice Landing)) (sites (mut (ArrayList u64))) (count (mut i64))] (-> void)
+  (for [l landings]
+    (when (= (.lands l) build/LANDS)
+      (site! (mut sites) (mut count) HANDLER (.returns l) (len code))
+      (cpu/take-thrown! (mut code) cpu/THROWN (.exception-pc vm) (.exception vm))
+      (let [jump (len code)]
+        (for [x cpu/JUMP] (push! (mut code) x))
+        (cpu/aim-jump! (mut code) jump (.end l)))))
+  (let [(mut any) false]
+    (for [l landings]
+      (when (= (.lands l) build/INTERPRETS)
+        (site! (mut sites) (mut count) HANDLER (.returns l) (len code))
+        (set! any true)))
+    (when any (cpu/go! (mut code) (.deopt-thrown vm))))
+  (for [l landings] (when (= (.lands l) build/LEAVES) (site! (mut sites) (mut count) HANDLER (.returns l) (len code))))
+  (when (any-leaves? landings) (cpu/take-thrown! (mut code) cpu/RESULT (.exception-pc vm) (.exception vm))))
+(defn any-leaves? [(landings (slice Landing))] (-> bool)
+  (let [(mut any) false]
+    (for [l landings] (when (= (.lands l) build/LEAVES) (set! any true)))
+    any))
+
 ;;; Each call HotSpot has control in, with what it finds in the frame then. Where the
 ;;; frame object for the pc is, -1 if there is no such call.
-(defn calls! [(b (ptr build/Build)) (vm Vm) (table (ptr maps/Table)) (body i64) (code (mut (ArrayList u8))) (sites (mut (ArrayList u64))) (count (mut i64))] (-> i64)
+(defn calls! [(b (ptr build/Build)) (vm Vm) (table (ptr maps/Table)) (body i64) (code (mut (ArrayList u8))) (sites (mut (ArrayList u64))) (count (mut i64)) (landings (mut (ArrayList Landing)))] (-> i64)
   (let [(mut rescue) -1]
     (for [s (.sites table)]
       (let [poll (get (.polls (.whole b)) (cast i64 (.site s)))
             end (+ body (.at s))
             java (= (.kind poll) build/JAVA)
             by-class (or (= (.how poll) build/VIRTUAL) (= (.how poll) build/INTERFACE))
-            placed (if java (cpu/place-call! (mut code) end by-class (= (.how poll) build/KNOWN)) (cpu/Placed :call end :cache end))
+            called (if (= (.lands poll) build/LANDS) (- end cpu/NONE-THROWN) end)
+            placed (if java (cpu/place-call! (mut code) called by-class (= (.how poll) build/KNOWN)) (cpu/Placed :call end :cache end :returns end))
             at (if (= (.kind poll) build/POLL) (- end cpu/POLL-FAULTS) (.call placed))
             (mut shown) 0]
         (when (= (.kind poll) build/POLL) (site! (mut sites) (mut count) MARK at (.poll vm)))
+        (when (!= (.lands poll) build/UNSEEN) (push! (mut landings) (Landing :returns (.returns placed) :end end :lands (.lands poll))))
         (when java
           (site! (mut sites) (mut count) MARK (if by-class (.cache placed) at)
                  (cond (= (.how poll) build/STATIC) (.static vm) (= (.how poll) build/SPECIAL) (.special vm) (= (.how poll) build/KNOWN) (.known vm)

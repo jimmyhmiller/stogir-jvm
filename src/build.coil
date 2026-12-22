@@ -16,12 +16,14 @@
 (target/machine-pick (import "jvm.a64" :as cpu) (import "jvm.x64" :as cpu))
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
+(import "jvm.method" :as method)
 (import "jvm.method" :use [Method])
 
 ;;; A call HotSpot has control in: the call, and from which of the `frames` on, how many,
 ;;; what it was doing is: the method compiled, then each that was inlined into the one
-;;; before. Of a call of a Java method also which (its handle), and how (STATIC ...).
-(defstruct Poll [(call u32) (first i64) (frames i64) (kind i64) (callee i64) (how i64) (told i64) (tells i64)])
+;;; before. Of a call of a Java method also which (its handle), and how (STATIC ...); and
+;;; what becomes of an exception that comes out of it (LANDS ...).
+(defstruct Poll [(call u32) (first i64) (frames i64) (kind i64) (callee i64) (how i64) (lands i64) (told i64) (tells i64)])
 
 ;;; What a method was doing: which (its handle), the instruction the interpreter goes on
 ;;; at, whether that is a call that is being done, how many locks are held, and from where
@@ -109,6 +111,7 @@
    (uncommon u64)                    ; the uncommon trap blob
    ; Why traps are, as HotSpot encodes that.
    (null-trap i64) (range-trap i64) (zero-trap i64) (cast-trap i64) (store-trap i64)
+   (unseen-trap i64)                 ; an exception thrown to a handler that is not compiled, as none ever came
    (thrown-trap i64)                 ; an exception thrown, or something else the interpreter does
    (other-trap i64)                  ; the receiver is of a class not seen before: the same
    (unresolved-trap i64)             ; what an instruction names is not known: the code is made again
@@ -182,6 +185,7 @@
    (polls (ArrayList Poll))
    (frames (ArrayList Frame))
    (slots (ArrayList Slot))
+   (landings (ArrayList Landing))  ; what is yet to be written of the calls exceptions are caught of
    (rescue u32)                    ; the frame object HotSpot saves a pc in when it leaves the code
    (catches bool)                  ; whether an exception may be for something here
    (inlining bool)                 ; whether methods are inlined
@@ -190,7 +194,7 @@
 (defn whole [(inlining bool)] (-> Whole)
   (let [heap (malloc-allocator)]
     (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :made (ArrayList::new [Fixed] heap) :bounds (ArrayList::new [Bound] heap) :unmade (ArrayList::new [Unmade] heap) :parts (ArrayList::new [Part] heap) :told (ArrayList::new [Told] heap) :tells 0 :odds (ArrayList::new [Odds] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
-           :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :reason "")))
+           :slots (ArrayList::new [Slot] heap) :landings (ArrayList::new [Landing] heap) :rescue (cir/none) :catches false :inlining inlining :reason "")))
 (defn free-whole! [(w (ptr Whole))] (-> void)
   (free! (field w objects))
   (free! (field w fixed))
@@ -202,6 +206,7 @@
   (free! (field w odds))
   (free! (field w polls))
   (free! (field w frames))
+  (free! (field w landings))
   (free! (field w slots)))
 
 ;;; A method being compiled: the one that was asked for, or one inlined into `caller`.
@@ -233,6 +238,7 @@
    (entered (ArrayList u8))        ; by bci, the kinds of the slots as the block is entered
    (depths (ArrayList i64))        ; by bci, the depth of the stack then; -1 if not reached
    (live (ArrayList u64))          ; by bci, the locals wanted as the block is entered
+   (lands (ArrayList bool))        ; by bci, whether exceptions out of the instruction go to the handlers it has here
    (block-at (ArrayList i64))      ; by bci, the number of the block it is in, from 0 at 0
    (loops loops/Loops)             ; of those blocks
    (rounds (ArrayList rounds/Rounds)) ; by block, the heads of a loop that has a budget, once made
@@ -261,12 +267,51 @@
 
 (defn words [(b (ptr Build))] (-> i64) (/ (+ (locals b) 63) 64))
 
+;;; What becomes of an exception that comes out of a call (HotSpot is told where each goes, by
+;;; where the call returns to). If something here is to have it and none ever came, HotSpot is
+;;; told of nothing: should one come it throws the code away, and the next has the handler.
+(const UNSEEN 0)
+(const LANDS 1)                 ; the code goes on at the end of the call, with the exception
+(const LEAVES 2)                ; it leaves the method: nothing here is for it
+(const INTERPRETS 3)            ; the interpreter does it
+;;; One of the first: where the code goes on then, and the exception.
+(defstruct Landing [(block u32) (exception u32)])
+
+(const NOT-COMPILED 8)          ; DeoptimizationReason.NotCompiledExceptionHandler
+(const OFTEN 10)                ; so many builds that lacked a handler are enough
+(defn often-lacked? [(b (ptr Build)) (h i64)] (-> bool) (>= (ask/ask (.asker b) ask/LEFT h NOT-COMPILED) OFTEN))
+
+(defn covers? [(h method/Handler) (at i64)] (-> bool) (and (>= at (.start h)) (< at (.end h))))
+
+;;; Whether an exception out of the instruction at `at` can go on in compiled code: that it goes
+;;; to the handlers there are is known where the loops are looked for, and each method on its way
+;;; gives back no lock but its own.
+(defn lands-here? [(b (ptr Build)) (at i64)] (-> bool)
+  (let [(mut all) false (mut known) true
+        lock (if (= (.locked (.method b)) 0) 0 1)]
+    (for [h (.handlers (.method b))]
+      (when (and (not all) (covers? h at))
+        (cond (= (.type h) method/ANY) (set! all true)
+              (= (.type h) method/UNKNOWN) (set! known false)
+              :else (do))))
+    (and (and known (or (get (.lands b) at) (not (wants? b at))))
+         (or all (and (= (.held b) lock) (or (not (inlined? b)) (lands-here? (.caller b) (.call-at b))))))))
+;;; Whether method `b` itself has something for it.
+(defn wants? [(b (ptr Build)) (at i64)] (-> bool)
+  (let [(mut yes) (or (> (.held b) 0) (!= (.locked (.method b)) 0))]
+    (for [h (.handlers (.method b))] (when (covers? h at) (set! yes true)))
+    yes))
+
+(defn lands-of [(b (ptr Build)) (at i64)] (-> i64)
+  (cond (not (caught? b at)) LEAVES
+        (lands-here? b at) LANDS
+        (or (often-lacked? b 0) (often-lacked? b (.handle (.method b)))) INTERPRETS
+        :else UNSEEN))
+
 ;;; Whether an exception out of the instruction at `at` may be for something here or in what
 ;;; called this: a handler, or a lock to let go.
 (defn caught? [(b (ptr Build)) (at i64)] (-> bool)
-  (let [(mut yes) (or (> (.held b) 0) (!= (.locked (.method b)) 0))]
-    (for [h (.handlers (.method b))] (when (and (>= at (.start h)) (< at (.end h))) (set! yes true)))
-    (or yes (and (inlined? b) (caught? (.caller b) (.call-at b))))))
+  (or (wants? b at) (and (inlined? b) (caught? (.caller b) (.call-at b)))))
 
 (defn declined? [(b (ptr Build))] (-> bool) (> (len (.reason (.whole b))) 0))
 
@@ -553,7 +598,7 @@
 ;;; Such a call: with what the interpreter needs to go on at `bci`, the locals `live` has
 ;;; (by bits) and the whole stack, shown. `values` go in `registers`. The code writes
 ;;; `clobbers`; with `sees`, HotSpot has the registers as they were while it runs.
-(defstruct Stop [(bci i64) (kind i64) (clobbers u64) (sees bool) (callee i64) (how i64) (result i64) (register u32)])
+(defstruct Stop [(bci i64) (kind i64) (clobbers u64) (sees bool) (callee i64) (how i64) (result i64) (register u32) (lands i64)])
 
 (defn stop! [(b (ptr Build)) (s Stop) (live (slice u64)) (code (slice u8)) (values (slice u32)) (registers (slice u32))] (-> u32)
   (let [f (.f b)
@@ -573,10 +618,13 @@
     ; The frame object HotSpot keeps a pc in, so it stays in the frame.
     (push! (mut args) (.rescue w))
     (while (< (len flags) (len args)) (push! (mut flags) (cast u32 cir/AF-SHOWN)))
-    (let [call (cir/shimcall! f (cir/none) (mut args) (mut flags) (.register s) (.clobbers s) code (.result s))]
+    ; The exception, if it may land, is one more result, or of a call without another the first.
+    (let [only (and (= (.lands s) LANDS) (= (.result s) cop/T-VOID))
+          call (cir/shimcall! f (cir/none) (mut args) (mut flags) (if only cpu/THROWN (.register s)) (.clobbers s) code (if only cop/T-I64 (.result s)))]
+      (when (and (= (.lands s) LANDS) (not only)) (cir/shim-result! f call cop/T-I64 cpu/THROWN))
       (when (.sees s) (cir/shim-sees! f call))
       (cir-maps/site! (.maps b) call)
-      (push! (field w polls) (Poll :call call :first first :frames (- (len (.frames w)) first) :kind (.kind s) :callee (.callee s) :how (.how s) :told tells :tells (- (len (.told w)) tells)))
+      (push! (field w polls) (Poll :call call :first first :frames (- (len (.frames w)) first) :kind (.kind s) :callee (.callee s) :how (.how s) :lands (.lands s) :told tells :tells (- (len (.told w)) tells)))
       (free! (mut args))
       (free! (mut flags))
       call)))
@@ -680,7 +728,7 @@
         (mut live) (ArrayList::new [u64] (malloc-allocator))]
     (for [i (range 0 (words b))] (push! (mut live) (get (.live b) (+ (* bci (words b)) i))))
     (cpu/poll! (mut code) (.polling-page (.vm b)))
-    (stop! b (Stop :bci bci :kind POLL :clobbers cpu/POLL-WRITES :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+    (stop! b (Stop :bci bci :kind POLL :clobbers cpu/POLL-WRITES :sees true :callee 0 :how 0 :result cop/T-VOID :register NOTHING :lands UNSEEN)
            (slice live) (slice code) [] [])
     (free! (mut code))
     (free! (mut live))))
@@ -704,7 +752,7 @@
         (mut live) (live-at b at)
         vm (.vm b)]
     (cpu/trap! (mut code) (p/cast u64 why) (.pending vm) (.uncommon vm))
-    (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING)
+    (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-VOID :register NOTHING :lands UNSEEN)
            (slice live) (slice code) [] [])
     (cir/unreachable! (.f b))
     (free! (mut code))
@@ -719,7 +767,7 @@
         (mut live) (live-at b at)
         registers [(cpu/vm-argument 0) (cpu/vm-argument 1) (cpu/vm-argument 2) (cpu/vm-argument 3)]]
     (cpu/call-vm! (mut code) (.vm-call (.vm b)) entry)
-    (let [v (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-I64 :register cpu/RESULT)
+    (let [v (stop! b (Stop :bci at :kind TRAP :clobbers (cpu/all-written) :sees false :callee 0 :how 0 :result cop/T-I64 :register cpu/RESULT :lands INTERPRETS)
                    (slice live) (slice code) values registers)]
       (free! (mut code))
       (free! (mut live))

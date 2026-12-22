@@ -24,8 +24,11 @@
    (constants (ArrayList Constant))
    (handlers (ArrayList Handler))])
 
-;;; An exception handler: the instructions it is for, and where it is.
-(defstruct Handler [(start i64) (end i64) (target i64)])
+;;; An exception handler: the instructions it is for, where it is, and what it catches: a type
+;;; by its handle, ANY, or UNKNOWN for a class that is not there yet.
+(defstruct Handler [(start i64) (end i64) (target i64) (type i64)])
+(const ANY -1)
+(const UNKNOWN -2)
 
 ;;; An entry of the constant pool that ldc loads: its kind, as JavaKind numbers them (-1
 ;;; for one that is not known yet), and its bits; of a reference, its handle.
@@ -51,7 +54,7 @@
                   :constants (ArrayList::new [Constant] heap) :handlers (ArrayList::new [Handler] heap))]
     (for [k (range 0 (ask/ask a ask/HANDLERS h 0))]
       (push! (mut (.handlers m)) (Handler :start (ask/ask a ask/HANDLER-FACT h (* 4 k)) :end (ask/ask a ask/HANDLER-FACT h (+ (* 4 k) 1))
-                                                :target (ask/ask a ask/HANDLER-FACT h (+ (* 4 k) 2)))))
+                                                :target (ask/ask a ask/HANDLER-FACT h (+ (* 4 k) 2)) :type (ask/ask a ask/HANDLER-FACT h (+ (* 4 k) 3)))))
     ; Each constant ldc loads, looked up now.
     (let [c (p/cast (ptr bc/Bytecode) (field m code)) (mut at) 0]
       (while (< at (len (.bytes c)))

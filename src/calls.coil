@@ -13,7 +13,7 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.build" :use [Build Stop JAVA STATIC SPECIAL VIRTUAL INTERFACE KNOWN NOTHING RETURNED bounded! code-of decline! type-of tracked! give! take! peek op1! word! object!
-                          not-null! trap! stop! live-at unmade-of depth now])
+                          not-null! trap! stop! fork! icmp! long! enter! LANDS Landing lands-of live-at unmade-of depth now])
 (import "jvm.objects" :as objects)
 
 ;;; Where argument `i` of `arguments` goes: the ints and the floating ones each in
@@ -90,6 +90,14 @@
 (defn call! [(b (ptr Build)) (s (ptr Site)) (h i64)] (-> u32)
   (java-call! b s h (cond (!= (p/cast i64 (.instead s)) 0) KNOWN (.static (.callee s)) STATIC :else SPECIAL)))
 
+;;; Unless `exception` is none, on in a block that is written once the instruction is.
+(defn caught! [(b (ptr Build)) (exception u32)] (-> void)
+  (let [none (fork! b (icmp! b cir/P-NE exception (long! b 0)) false)
+        there (.cur (.f b))]
+    (cir/mark-cold! (.f b) there)
+    (push! (field (.whole b) landings) (Landing :block there :exception (tracked! b exception)))
+    (enter! (.f b) none)))
+
 ;;; The call of method `handle`, by `how` (STATIC ...; KNOWN goes to where the method says its
 ;;; code is): what it returns, none if nothing.
 (defn java-call! [(b (ptr Build)) (s (ptr Site)) (handle i64) (how i64)] (-> u32)
@@ -109,12 +117,15 @@
         (cpu/java-call! (mut code) by-class (cast u64 (.no-klass (.vm b)))))
     (let [(mut live) (live-at b (.at s))
           k (.result s)
+          lands (lands-of b (.at s))
+          _ (do (when (= lands LANDS) (cpu/none-thrown! (mut code))) 0)
           v (stop! b (Stop :bci (.at s) :kind JAVA :clobbers (cpu/all-lost) :sees false :callee handle :how how
                            :result (cond (= k bc/VOID) cop/T-VOID (= k bc/INT) cop/T-I64 :else (type-of k))
-                           :register (cond (= k bc/VOID) NOTHING (floating? (cast u8 k)) cpu/FLOATS :else cpu/RESULT))
+                           :register (cond (= k bc/VOID) NOTHING (floating? (cast u8 k)) cpu/FLOATS :else cpu/RESULT) :lands lands)
                    (slice live) (slice code) (slice values) (slice registers))]
       (free! (mut live))
       (free! (mut values))
       (free! (mut registers))
       (free! (mut code))
+      (when (= lands LANDS) (caught! b (cir/call-result (.f b) v (if (= k bc/VOID) 0 1))))
       (cond (= k bc/VOID) (cir/none) (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (bounded! b (tracked! b v) handle RETURNED) :else v))))

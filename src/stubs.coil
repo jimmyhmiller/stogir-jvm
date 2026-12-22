@@ -1,5 +1,6 @@
 ;;; Code between compiled code and the VM that is no method's, made once: a call of a
-;;; function of the VM's, and the way an exception goes out of a method.
+;;; function of the VM's, the way an exception goes out of a method, and where one that comes
+;;; out of a call goes in the method that called.
 (module jvm.stubs)
 (import "coil.primitive" :as p)
 (import "coil.alloc" :use [malloc-allocator])
@@ -10,7 +11,7 @@
 
 
 ;;; Where they are.
-(defstruct Stubs [(vm-call u64) (unwind u64)])
+(defstruct Stubs [(vm-call u64) (unwind u64) (caught u64)])
 
 (defn stubs! [(a (ptr ask/Asker))] (-> Stubs)
   (let [(mut call) (ArrayList::new [u8] (malloc-allocator))
@@ -18,7 +19,11 @@
         entry (p/cast u64 (ask/needed a ask/ADDRESS "SharedRuntime::exception_handler_for_return_address"))
         returns (cpu/vm-call! (mut call) (anchor-of a) entry)
         _ (do (cpu/unwind! (mut out) entry) 0)
-        s (Stubs :vm-call (install! a (slice call) returns) :unwind (install! a (slice out) -1))]
+        (mut in) (ArrayList::new [u8] (malloc-allocator))
+        asks (cpu/caught! (mut in) (anchor-of a) (ask/needed a ask/FIELD "JavaThread::_exception_pc") (ask/needed a ask/FIELD "JavaThread::_exception_oop")
+                          (p/cast u64 (ask/needed a ask/ADDRESS "JVMCIRuntime::exception_handler_for_pc")))
+        s (Stubs :vm-call (install! a (slice call) returns) :unwind (install! a (slice out) -1) :caught (install! a (slice in) asks))]
+    (free! (mut in))
     (free! (mut call))
     (free! (mut out))
     s))

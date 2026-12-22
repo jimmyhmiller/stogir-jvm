@@ -33,7 +33,7 @@
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
 (import "jvm.joins" :as joins)
-(import "jvm.build" :use [Joining joining meet! defers? edge! Edge Carried now enter! Build rare? STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! bounded! forget! Fixed odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors! class-of unmade-of])
+(import "jvm.build" :use [Joining joining meet! defers? edge! Edge Carried now enter! Build rare? STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock set-kind! UNSEEN INTERPRETS NOT-COMPILED OFTEN covers? lands-of kind-at fork! leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! bounded! forget! Fixed odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors! class-of unmade-of])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -365,7 +365,8 @@
         callee (link/callee-at (.asker b) (.handle (.method b)) entry op)]
     (if (not (.known callee))
         (do (trap! b at (.unresolved-trap (.vm b))) false)
-        (let [(mut s) (calls/site! b at op callee)
+        (let [pending (len (.landings (.whole b)))
+              (mut s) (calls/site! b at op callee)
               m (do (unless (rare? b at) (handles/within! b (mut s)))
                     (handles/target b (mut s)))
               on (if (>= m 0)
@@ -375,7 +376,70 @@
                        on)
                      (made! b (mut s)))]
           (calls/free-site! (mut s))
+          (land! b at pending)
           on))))
+
+;;; What becomes of the exceptions that come out of the instruction at `at`, just written: its
+;;; landings are those from the `pending`th on.
+(defn land! [(b (ptr Build)) (at i64) (pending i64)] (-> void)
+  (let [here (.cur (.f b))
+        n (len (.landings (.whole b)))]
+    (for [i (range pending n)]
+      (let [l (get (.landings (.whole b)) i)]
+        (cir/set-block! (.f b) (.block l))
+        (caught! b at (.exception l) true)))
+    (for [_ (range pending n)] (pop! (field (.whole b) landings)))
+    (when (> n pending) (cir/set-block! (.f b) here))))
+
+;;; Exception `x`, not null, comes out of the instruction at `at`: to the first handler that is
+;;; for it, here or in what called this, or out of the method. If it is `rare`, so is that.
+(defn caught! [(b (ptr Build)) (at i64) (x u32) (rare bool)] (-> void)
+  (let [f (.f b)
+        (mut on) true]
+    (for [h (.handlers (.method b))]
+      (when (and on (covers? h at))
+        (let [t (link/type-of-handle (.asker b) (.type h))]
+          (cond (or (= (.type h) method/ANY) (or (objects/surely? b x t) (objects/unless-null? b x t)))
+                  (do (handle! b at (.target h) x rare) (set! on false))
+                ; Of a class that is known, and is not that.
+                (>= (class-of b x) 0) (do)
+                :else (let [other (fork! b (objects/is! b x t) false)]
+                        (handle! b at (.target h) x rare)
+                        (enter! f other))))))
+    (when on
+      (let [held (.held b)]
+        (when (!= (.locked (.method b)) 0) (locks/unlock! b))
+        (when (!= (.held b) 0) (decline! b "an exception leaves a method with a lock held"))
+        (if (inlined? b)
+            (caught! (.caller b) (.call-at b) x rare)
+            (leave! b x))
+        (set! (.held b) held)))))
+
+;;; To the handler at `to` with the exception, and nothing else, on the stack; which for what is
+;;; written next is as it was.
+(defn handle! [(b (ptr Build)) (at i64) (to i64) (x u32) (rare bool)] (-> void)
+  (let [was (depth b)
+        kind (kind-at b (locals b))]
+    (set! (.depth (field b kinds)) 0)
+    (give! b bc/OBJECT x)
+    (go! b at to)
+    (when rare (push! (field b rare) to))
+    (set-kind! b (locals b) kind)
+    (set! (.depth (field b kinds)) was)))
+
+;;; Out of the method with exception `x`.
+(defn leave! [(b (ptr Build)) (x u32)] (-> void)
+  (let [f (.f b)
+        code cpu/JUMP                               ; to where exceptions leave
+        (mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut regs) (ArrayList::new [u32] (malloc-allocator))]
+    (push! (mut args) x)
+    (push! (mut regs) cpu/RESULT)
+    (let [call (cir/shimcall! f (cir/none) (mut args) (mut regs) NOTHING (: 0 u64) code cop/T-VOID)]
+      (cir/shim-fix! f call 0 (cast u32 asm/R-HERE) (.leave b)))
+    (free! (mut args))
+    (free! (mut regs))
+    (cir/unreachable! f)))
 
 ;;; The call `s`, one way or another. Whether the code goes on after it.
 (defn made! [(b (ptr Build)) (s (ptr calls/Site))] (-> bool)
@@ -645,27 +709,17 @@
 (defn opcode-reason [(op i64)] (-> String)
   "an instruction that is not compiled yet")
 
-;;; athrow: out of the method, if nothing in it catches anything; what is caught, and what a
-;;; debugger wants to see, the interpreter throws.
+;;; athrow: to what catches it, or out of the method. What a debugger wants to see, the
+;;; interpreter throws.
 (defn throw! [(b (ptr Build)) (at i64)] (-> void)
-  (if (caught? b at)
-      (trap! b at (.thrown-trap (.vm b)))
-      (let [f (.f b)
-            x (objects/real! b at (peek b 0 bc/OBJECT))
-            registers [cpu/RESULT]
-            code cpu/JUMP]                              ; to where exceptions leave
-        (not-null! b at x)
-        (check! b at (icmp! b cir/P-EQ (cir/load-mem! f cop/T-I64 (thread! b) (.post-exceptions (.vm b)) 4 false) (long! b 0))
-                (.thrown-trap (.vm b)))
-        (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
-              (mut regs) (ArrayList::new [u32] (malloc-allocator))]
-          (push! (mut args) x)
-          (push! (mut regs) (get registers 0))
-          (let [call (cir/shimcall! f (cir/none) (mut args) (mut regs) NOTHING (: 0 u64) code cop/T-VOID)]
-            (cir/shim-fix! f call 0 (cast u32 asm/R-HERE) (.leave b)))
-          (free! (mut args))
-          (free! (mut regs)))
-        (cir/unreachable! f))))
+  (let [lands (lands-of b at)]
+    (cond (= lands UNSEEN) (trap! b at (.unseen-trap (.vm b)))
+          (= lands INTERPRETS) (trap! b at (.thrown-trap (.vm b)))
+          :else (let [x (objects/real! b at (peek b 0 bc/OBJECT))]
+                  (not-null! b at x)
+                  (check! b at (icmp! b cir/P-EQ (cir/load-mem! (.f b) cop/T-I64 (thread! b) (.post-exceptions (.vm b)) 4 false) (long! b 0))
+                          (.thrown-trap (.vm b)))
+                  (caught! b at x false)))))
 
 ;;; From where block `bci` begins to where the next does.
 (defn block! [(b (ptr Build)) (bci i64)] (-> void)
@@ -712,7 +766,8 @@
         w (+ (.locals c) (.stack c))
         (mut leaders) (leaders-of m)
         (mut block-at) (ArrayList::new [i64] heap)
-        method-loops (loops-of c from (mut leaders) (mut block-at))
+        (mut lands) (lands-in asker m)
+        method-loops (loops-of m from (mut leaders) (mut lands) (mut block-at))
         (mut b) (Build :f f :maps maps :tests tests :method m :vm vm
                        :asker asker :maker maker :data-names names :leave leave :whole whole
                        :caller (p/cast (ptr Build) 0) :call-at -1 :size (inlining/cost asker (.handle m)) :joins (p/cast (ptr Joining) 0) :result (cir/none)
@@ -722,7 +777,7 @@
                        :blocks (ArrayList::new [u32] heap) :entered (ArrayList::new [u8] heap)
                        :depths (ArrayList::new [i64] heap) :live (ArrayList::new [u64] heap)
                        :vars (ArrayList::new [u32] heap) :kinds (bc/kinds c) :work (ArrayList::new [i64] heap)
-                       :block-at block-at :loops method-loops
+                       :lands lands :block-at block-at :loops method-loops
                        :rounds (ArrayList::new [rounds/Rounds] heap) :leaves (ArrayList::new [u32] heap)
                        :holding (ArrayList::new [bool] heap) :unwritten (ArrayList::new [Unwritten] heap)
                        :edges (ArrayList::new [Edge] heap) :direct (ArrayList::new [bool] heap)
@@ -741,8 +796,9 @@
 
 ;;; The loops of the code's blocks, entered at `from`, numbered in order of where they begin; and into
 ;;; `block-at`, by bci, the number of the block it is in.
-(defn loops-of [(c (ptr bc/Bytecode)) (from i64) (leaders (ptr (ArrayList bool))) (block-at (mut (ArrayList i64)))] (-> loops/Loops)
-  (let [n (len (.bytes c))
+(defn loops-of [(m (ptr method/Method)) (from i64) (leaders (ptr (ArrayList bool))) (lands (ptr (ArrayList bool))) (block-at (mut (ArrayList i64)))] (-> loops/Loops)
+  (let [c (p/cast (ptr bc/Bytecode) (field m code))
+        n (len (.bytes c))
         heap (malloc-allocator)
         (mut leads) (ArrayList::new [i64] heap)
         (mut starts) (ArrayList::new [i64] heap)
@@ -758,6 +814,10 @@
         (push! (mut starts) (len succs))
         (clear! (mut next))
         (successors! c last end (mut next))
+        (for [h (.handlers m)]
+          (let [(mut goes) false]
+            (for [at (range (get leads k) end)] (when (and (get lands at) (covers? h at)) (set! goes true)))
+            (when goes (push! (mut next) (.target h)))))
         (for [i (range 0 (len next))] (push! (mut succs) (get block-at (get next i))))))
     (push! (mut starts) (len succs))
     (let [l (loops/loops (len leads) (get block-at from) (slice starts) (slice succs))]
@@ -766,6 +826,25 @@
       (free! (mut succs))
       (free! (mut next))
       l)))
+
+;;; Which instructions of `m` have exceptions that go to its handlers, or let go its lock, in
+;;; compiled code: each that throws, and the calls that one came out of.
+(defn lands-in [(a (ptr ask/Asker)) (m (ptr method/Method))] (-> (ArrayList bool))
+  (let [c (p/cast (ptr bc/Bytecode) (field m code))
+        n (len (.bytes c))
+        some (or (> (len (.handlers m)) 0) (!= (.locked m) 0))
+        all (and some (or (>= (ask/ask a ask/LEFT 0 NOT-COMPILED) OFTEN) (>= (ask/ask a ask/LEFT (.handle m) NOT-COMPILED) OFTEN)))
+        (mut lands) (ArrayList::new [bool] (malloc-allocator))
+        (mut at) 0]
+    (for [_ (range 0 n)] (push! (mut lands) false))
+    (while (and some (< at n))
+      (let [op (bc/u1 c at)
+            (mut covered) (!= (.locked m) 0)]
+        (for [h (.handlers m)] (when (covers? h at) (set! covered true)))
+        (when (and covered (or (= op 191) (and (and (>= op 182) (<= op bc/INVOKEDYNAMIC)) (or all (= (ask/ask a ask/THREW (.handle m) at) 1)))))
+          (set! (mut lands) at true)))
+      (set! at (bc/next-at c at)))
+    lands))
 
 (defn leaders-of [(m (ptr method/Method))] (-> (ArrayList bool))
   (let [(mut l) (bc/leaders (field m code))]
@@ -783,6 +862,7 @@
   (free! (field b depths))
   (free! (field b live))
   (free! (field b block-at))
+  (free! (field b lands))
   (loops/free-loops! (field b loops))
   (free! (field b rounds))
   (free! (field b leaves))

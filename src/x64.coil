@@ -150,10 +150,10 @@
   (call-r! (mut out) RAX)
   (nothing! (mut out) AFTER))
 
-(defstruct Placed [(call i64) (cache i64)])
+(defstruct Placed [(call i64) (cache i64) (returns i64)])
 (defn place-call! [(code (mut (ArrayList u8))) (end i64) (by-class bool) (known bool)] (-> Placed)
   (if known
-      (Placed :call (- end (+ AFTER 2)) :cache end)
+      (Placed :call (- end (+ AFTER 2)) :cache end :returns (- end AFTER))
       (let [from (- end (+ CALL (+ AFTER SLACK)))
             ; Where it goes to, a byte on, is written while others run it.
             before (% (- 4 (% (+ from 1) 4)) 4)
@@ -165,7 +165,7 @@
         (nothing! (mut made) (- SLACK before))
         (over! (mut code) from (slice made))
         (free! (mut made))
-        (Placed :call (+ from before) :cache (- from LITERAL)))))
+        (Placed :call (+ from before) :cache (- from LITERAL) :returns (+ from (+ before CALL))))))
 
 ;;; Compares the guard, which is in the instruction, with the thread's.
 (const BARRIER-WRITES (: 0x400 u64))
@@ -218,11 +218,13 @@
   (align! (mut code) 32))
 (defn before-front! [(code (mut (ArrayList u8)))] (-> void) (nothing! (mut code) 16))
 
-;;; The exception is in rax, where it is from in rdx.
-(defn thrown! [(code (mut (ArrayList u8))) (pc i64) (exception i64) (to u64)] (-> void)
-  (store! (mut code) RDX THREAD pc)
-  (store! (mut code) RAX THREAD exception)
-  (go! (mut code) to))
+(const THROWN RDX)
+(const NONE-THROWN 2)
+(defn none-thrown! [(out (mut (ArrayList u8)))] (-> void) (bytes! (mut out) [(: 0x31 u8) 0xD2])) ; xor edx, edx
+(defn take-thrown! [(out (mut (ArrayList u8))) (r u32) (pc i64) (exception i64)] (-> void)
+  (load! (mut out) r THREAD exception)
+  (zero! (mut out) THREAD exception)
+  (zero! (mut out) THREAD pc))
 (defn leave-method! [(code (mut (ArrayList u8))) (frame i64) (to u64)] (-> void)
   (rex! (mut code) 8 RSP RSP) (byte! (mut code) 0x8D) (at! (mut code) RSP RSP (- frame 16))
   (pop-r! (mut code) RBP)
@@ -266,6 +268,31 @@
   (pop-r! (mut out) RAX)
   (pop-r! (mut out) RDX)
   (jump-r! (mut out) R10))
+
+;;; The exception is in rax, where the call returns to in rdx.
+(defn caught! [(out (mut (ArrayList u8))) (t Anchor) (at-pc i64) (exception i64) (entry u64)] (-> i64)
+  (store! (mut out) RDX THREAD at-pc)
+  (store! (mut out) RAX THREAD exception)
+  (push-r! (mut out) RDX)                                          ; as if called from there
+  (push-r! (mut out) RBP)
+  (mov! (mut out) RBP RSP)
+  (store! (mut out) RBP THREAD (.fp t))
+  (let [at (len out)]
+    (bytes! (mut out) [(: 0x4C u8) 0x8D 0x15 0 0 0 0])             ; lea r10, [where it returns to]
+    (store! (mut out) R10 THREAD (.pc t))
+    (store! (mut out) RSP THREAD (.sp t))
+    (mov! (mut out) RDI THREAD)
+    (address! (mut out) R11 entry)
+    (call-r! (mut out) R11)
+    (let [returns (len out)]
+      (aim! (mut out) (+ at 3) returns)
+      (zero! (mut out) THREAD (.sp t))
+      (zero! (mut out) THREAD (.fp t))
+      (zero! (mut out) THREAD (.pc t))
+      (pop-r! (mut out) RBP)
+      (pop-r! (mut out) R10)
+      (jump-r! (mut out) RAX)
+      returns)))
 
 ;;; A call of r11, which takes the thread and rsi on, may stop the thread and move objects,
 ;;; and leaves an object in the thread: that in rax. An exception it leaves instead goes

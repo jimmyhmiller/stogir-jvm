@@ -149,7 +149,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -394,7 +394,10 @@ public final class Glue extends JVMCIServiceLocator {
                 // Handler b >> 2 of method a: where what it is for begins and ends, and it.
                 case HANDLER_FACT: {
                     ExceptionHandler h = method(a).getExceptionHandlers()[(int) (b >> 2)];
-                    return (b & 3) == 0 ? h.getStartBCI() : (b & 3) == 1 ? h.getEndBCI() : h.getHandlerBCI();
+                    if ((b & 3) != 3) return (b & 3) == 0 ? h.getStartBCI() : (b & 3) == 1 ? h.getEndBCI() : h.getHandlerBCI();
+                    // What it catches: a type, -1 for anything, -2 for one that is not there yet.
+                    JavaType t = h.getCatchType();
+                    return h.isCatchAll() ? -1 : t instanceof HotSpotResolvedObjectType ? handle(t) : -2;
                 }
                 // What field a of the object b holds, if that is so for good, or -1.
                 case HELD_FIELD: {
@@ -457,6 +460,8 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 // Where HotSpot has method a, for code that is gone if the method is.
                 // Where in a class it says which method runs for a: how far into the class.
+                // Whether an exception ever came out of the call at b of method a, or to it.
+                case THREW: return method(a).getProfilingInfo().getExceptionSeen((int) b) == jdk.vm.ci.meta.TriState.TRUE ? 1 : 0;
                 case VTABLE: return method(a).vtableEntryOffset(method(a).getDeclaringClass());
                 case CODE_METHOD: {
                     named.add((HotSpotResolvedObjectType) method(a).getDeclaringClass());
@@ -596,7 +601,7 @@ public final class Glue extends JVMCIServiceLocator {
         // rescue slot is (-1 for none), the data section's size, how many sites, how much of the code is before its traps; the
         // code and the data, eight bytes to a word; then sites, each a kind and its pc.
         // After the data, which references go in it: how many, then each its handle and where.
-        static final int MARK = 1, DATA = 3, SAFEPOINT = 4, CALL = 6;
+        static final int MARK = 1, DATA = 3, SAFEPOINT = 4, HANDLER = 5, CALL = 6;
         long[] w;
         int at;
         long next() { return w[at++]; }
@@ -639,6 +644,8 @@ public final class Glue extends JVMCIServiceLocator {
                         all.add(new DataPatch(pc, ref));
                         break;
                     }
+                    // Where an exception goes that comes out of the call that returns here.
+                    case HANDLER: all.add(new jdk.vm.ci.code.site.ExceptionHandler(pc, (int) next())); break;
                     case SAFEPOINT: all.add(new Infopoint(pc, debugInfo(), InfopointReason.SAFEPOINT)); break;
                     default: throw new IllegalStateException("no site of kind " + kind);
                 }
