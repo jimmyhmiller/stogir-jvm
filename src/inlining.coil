@@ -2,11 +2,14 @@
 (module jvm.inlining)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format])
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :use [Site])
-(import "jvm.build" :use [Build inlined? code-of])
+(import "jvm.build" :use [Build inlined? code-of class-of])
 (import "native-backend.jit.loops" :as loops)
 
 ;;; A method a call may go to, if the receiver's class is `klass`, or whatever it is if
@@ -31,7 +34,11 @@
         (mut rest) NEVER]
     (if (or (.static c) (or (= (.op s) bc/INVOKESPECIAL) (.bound c)))
         (push! (mut ways) (Way :klass 0 :method (.handle c)))
-        (let [only (if (= (.op s) 182) (ask/ask a ask/ONLY (.handle c) 0) -1)]
+        (let [class (class-of b (get (.values s) 0))
+              sure (if (< class 0) -1 (concrete a c m class))
+              only (cond (>= sure 0) sure
+                         (= (.op s) 182) (ask/ask a ask/ONLY (.handle c) 0)
+                         :else -1)]
           (if (>= only 0)
               (push! (mut ways) (Way :klass 0 :method only))
               (let [n (ask/ask a ask/RECEIVER m (* 8 (.at s)))
@@ -45,7 +52,10 @@
                       (and (= n 2) (and (= others 0) (>= (.method second) 0)))
                         (do (push! (mut ways) first) (push! (mut ways) second) (when trusted (set! rest TRAP)))
                       (>= (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 4)) 900) (push! (mut ways) first)
-                      :else (do))))))
+                      :else (do))
+                (when (and (told?) (= (len ways) 0))
+                  (say b (.at s) "called by its class" (.handle c)
+                       (format (malloc-allocator) "{} classes, {} of 1000 others; the first is {} of 1000" n others (ask/ask a ask/RECEIVER m (+ (* 8 (.at s)) 4)))))))))
     (Plan :ways ways :rest rest)))
 
 ;;; That of the `k`-th most frequent class of receiver at instruction `at` of method `m`,
@@ -54,7 +64,11 @@
   (let [t (ask/ask a ask/RECEIVER m (+ (* 8 at) (+ 2 k)))]
     (if (< t 0)
         (Way :klass 0 :method -1)
-        (Way :klass (ask/ask a ask/TYPE-FACT t 0) :method (ask/ask a ask/CONCRETE (.handle c) t)))))
+        (Way :klass (ask/ask a ask/TYPE-FACT t 0) :method (concrete a c m t)))))
+
+;;; The method that a call of `c` in method `m` is of if the receiver is of class `t`, or -1.
+(defn concrete [(a (ptr ask/Asker)) (c link/Callee) (m i64) (t i64)] (-> i64)
+  (ask/ask a ask/CONCRETE (.handle c) (+ t (<< m 32))))
 
 ;;; Bytes of bytecode: what is worth inlining unless it is seldom called, what is if it is
 ;;; called often, and how much goes into one method (MaxInlineSize, FreqInlineSize,
@@ -76,6 +90,28 @@
 
 ;;; Whether `method`, called at `at` in `b`, is inlined.
 (defn inlined-there? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
+  (let [yes (worth? b at method)]
+    (when (told?)
+      (say b at (if yes "inlined" "called") method
+           (format (malloc-allocator) "{} bytes, run {} times in {}; {} so far, {} deep, {} the same"
+                   (ask/ask (.asker b) ask/CALLEE-FACT method 3) (executions b at) (entries b) (.size (.whole b)) (deep b) (times b method))))
+    yes))
+
+;;; STOGIR_JVM_INLINING: say of each call what is done, and by what.
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(defn told? [] (-> bool) (!= (p/cast u64 (getenv c"STOGIR_JVM_INLINING")) 0))
+(defn say [(b (ptr Build)) (at i64) (what String) (method i64) (why String)] (-> void)
+  (let [a (.asker b)
+        (mut callee) (ask/bytes a ask/NAME method)
+        (mut caller) (ask/bytes a ask/NAME (.handle (.method b)))
+        (mut root) (ask/bytes a ask/NAME 0)]
+    (ask/say a (format (malloc-allocator) "inlining: {} | {} @ {} | {} {} | {}" (text-of (slice root)) (text-of (slice caller)) at what (text-of (slice callee)) why))
+    (free! (mut callee))
+    (free! (mut caller))
+    (free! (mut root))))
+(defn text-of [(b (slice u8))] (-> String) (cast String b))
+
+(defn worth? [(b (ptr Build)) (at i64) (method i64)] (-> bool)
   (let [a (.asker b)
         size (ask/ask a ask/CALLEE-FACT method 3)]
     (cond (not (.inlining (.whole b))) false

@@ -30,7 +30,7 @@
 (import "jvm.locks" :as locks)
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -353,7 +353,7 @@
         n (len (.ways plan))
         (mut blocks) (ArrayList::new [u32] (malloc-allocator))
         result (if (= k bc/VOID) (cir/none) (cir/new-var! f (type-of k)))
-        (mut meet) (calls/Joining :block (cir/none))]
+        (mut meet) (calls/Joining :block (cir/none) :type -1)]
     ; Which it is, with the arguments still on the stack for the interpreter.
     (when (and (> n 0) (!= (.klass (get (.ways plan) 0)) 0))
       (let [klass (objects/klass! b (get (.values s) 0))]
@@ -378,7 +378,10 @@
         false
         (do (cir/set-block! f (.block meet))
             (cir/seal! f (.block meet))      ; each way it goes is there
-            (when (!= k bc/VOID) (give! b k (cir/use-var! f result)))
+            (when (!= k bc/VOID)
+              (let [v (cir/use-var! f result)]
+                (when (and (= n 1) (and (= (.rest plan) inlining/NEVER) (>= (.type meet) 0))) (is-one-of! b v (.type meet)))
+                (give! b k v)))
             true))))
 
 ;;; The call where it is known to be of the method `h`.
@@ -391,7 +394,8 @@
 (defn inline! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> void)
   (let [f (.f b)
         (mut what) (method/method-of (.asker b) h)
-        (mut c) (build f (.maps b) (.tests b) (mut what) (.vm b) (.whole b) (.asker b) (.maker b) (.data-names b) (.leave b))
+        (mut c) (build f (.maps b) (.tests b) (mut what) (.vm b) (.whole b) (.asker b) (.maker b) (.data-names b) (.leave b) 0)
+        (mut written) (bc/written (code-of (mut c)))
         (mut slot) 0]
     (ask/ask (.asker b) ask/INLINED h 0)
     (set! (.size (.whole b)) (+ (.size (.whole b)) (len (.bytes (.code what)))))
@@ -402,8 +406,11 @@
     (for [i (range 0 (len (.kinds s)))]
       (let [k (cast i64 (get (.kinds s) i)) v (get (.values s) i)]
         (store! (mut c) slot k v)
+        (push! (mut (.given c)) (if (get written slot) (cir/none) v))
+        (when (bc/wide? k) (push! (mut (.given c)) (cir/none)))
         (when (and (= i 0) (not (.static what))) (set! (.receiver c) (cir/resolve f v)))
         (set! slot (+ slot (bc/slots k)))))
+    (free! (mut written))
     (when (loops/any? (field (mut c) loops)) (holds-loop! b (.at s)))
     (body! (mut c))
     (set! (.block m) (.after c))
@@ -563,18 +570,18 @@
 ;;; ---- the function --------------------------------------------------------------------
 
 (defn build [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (tests (ptr cir-rounds/Rounds)) (m (ptr method/Method)) (vm (ptr Vm)) (whole (ptr Whole))
-             (asker (ptr ask/Asker)) (maker (ptr code/Maker)) (names (ptr (ArrayList u32))) (leave u32)] (-> Build)
+             (asker (ptr ask/Asker)) (maker (ptr code/Maker)) (names (ptr (ArrayList u32))) (leave u32) (from i64)] (-> Build)
   (let [heap (malloc-allocator)
         c (field m code)
         n (len (.bytes c))
         w (+ (.locals c) (.stack c))
         (mut leaders) (leaders-of m)
         (mut block-at) (ArrayList::new [i64] heap)
-        method-loops (loops-of c (mut leaders) (mut block-at))
+        method-loops (loops-of c from (mut leaders) (mut block-at))
         (mut b) (Build :f f :maps maps :tests tests :method m :vm vm
                        :asker asker :maker maker :data-names names :leave leave :whole whole
                        :caller (p/cast (ptr Build) 0) :call-at -1 :after (cir/none) :result (cir/none)
-                       :receiver (cir/none) :final-written false
+                       :receiver (cir/none) :given (ArrayList::new [u32] heap) :final-written false
                        :locks (ArrayList::new [Lock] heap) :held 0 :helds (ArrayList::new [i64] heap)
                        :leaders leaders
                        :blocks (ArrayList::new [u32] heap) :entered (ArrayList::new [u8] heap)
@@ -594,9 +601,9 @@
       (push! (mut (.rounds b)) (rounds/Rounds :outer (cir/none) :inner (cir/none) :left (cir/none) :budget (cir/none))))
     b))
 
-;;; The loops of the code's blocks, numbered in order of where they begin; and into
+;;; The loops of the code's blocks, entered at `from`, numbered in order of where they begin; and into
 ;;; `block-at`, by bci, the number of the block it is in.
-(defn loops-of [(c (ptr bc/Bytecode)) (leaders (ptr (ArrayList bool))) (block-at (mut (ArrayList i64)))] (-> loops/Loops)
+(defn loops-of [(c (ptr bc/Bytecode)) (from i64) (leaders (ptr (ArrayList bool))) (block-at (mut (ArrayList i64)))] (-> loops/Loops)
   (let [n (len (.bytes c))
         heap (malloc-allocator)
         (mut leads) (ArrayList::new [i64] heap)
@@ -615,7 +622,7 @@
         (successors! c last end (mut next))
         (for [i (range 0 (len next))] (push! (mut succs) (get block-at (get next i))))))
     (push! (mut starts) (len succs))
-    (let [l (loops/loops (len leads) (slice starts) (slice succs))]
+    (let [l (loops/loops (len leads) (get block-at from) (slice starts) (slice succs))]
       (free! (mut leads))
       (free! (mut starts))
       (free! (mut succs))
@@ -629,6 +636,7 @@
 
 (defn free-build! [(b (ptr Build))] (-> void)
   (free! (field b locks))
+  (free! (field b given))
   (free! (field b helds))
   (free! (field b leaders))
   (free! (field b blocks))
@@ -723,7 +731,7 @@
   (go! b -1 bci)
   (write-unwritten! b)
   ; Unless it is gone back to, all that is known of the arguments is known there.
-  (when (not (loops/head? (field b loops) (block-of b bci))) (cir/seal! (.f b) (get (.blocks b) bci)))
+  (when (and (.reducible (.loops b)) (not (loops/head? (field b loops) (block-of b bci)))) (cir/seal! (.f b) (get (.blocks b) bci)))
   (while (and (> (len (.work b)) 0) (not (declined? b)))
     (let [next (get (.work b) (- (len (.work b)) 1))]
       (pop! (field b work))

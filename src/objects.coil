@@ -9,7 +9,7 @@
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
-(import "jvm.build" :use [Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
+(import "jvm.build" :use [Build leaf-call! code-of  tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call!])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -364,6 +364,7 @@
         top (cir/load-mem! f cop/T-I64 thread (.room vm) 8 false)
         after (cir/op2! f cop/OP-ADD cop/T-I64 top bytes 0 0)]
     (cir/condbr! f (icmp! b cir/P-ULE after (cir/load-mem! f cop/T-I64 thread (.room-end vm) 8 false)) begun other)
+    (cir/seal! f begun)
     (cir/set-block! f begun)
     (cir/store-mem! f thread after (.room vm) 8)
     (cir/store-mem! f top (long! b (.header vm)) 0 8)
@@ -392,9 +393,12 @@
         rest (cir/new-block! f)]
     (cir/mark-cold! f other)
     (cir/condbr! f fits near other)
+    (cir/seal! f near)
     (cir/set-block! f near)
     (let [object (carve! b (long! b (.klass t)) bytes other)]
       (cir/br! f rest)
+      (cir/seal! f rest)
+      (cir/seal! f other)
       (cir/set-block! f other)
       (cir/def-var! f made (vm-call! b at entry values))
       (cir/br! f join)
@@ -405,6 +409,7 @@
   (publish! b)
   (cir/def-var! (.f b) (.var m) (.object m))
   (cir/br! (.f b) (.join m))
+  (cir/seal! (.f b) (.join m))
   (cir/set-block! (.f b) (.join m))
   (tracked! b (cir/use-var! (.f b) (.var m))))
 
@@ -426,7 +431,9 @@
         (let [klass [(long! b (.klass t))]
               m (begin-object! b at t (long! b (.size t)) (long! b 1) (.new-instance (.vm b)) klass)]
           (clear! b (.object m) t)
-          (give! b bc/OBJECT (done! b m))
+          (let [o (done! b m)]
+            (is-one-of! b o (.handle t))
+            (give! b bc/OBJECT o))
           true))))
 
 ;;; An array longer than this, or whose length is negative, the VM makes.
@@ -553,10 +560,10 @@
   (let [k (klass! b o) of (long! b (.klass t))]
     (if (.leaf t) (icmp! b cir/P-EQ k of) (extends! b k of (long! b (.check t))))))
 
-;;; Whether the reference `o` is known, and of type `t`.
+;;; Whether the reference `o` is surely one, and of type `t`.
 (defn surely? [(b (ptr Build)) (o u32) (t link/Type)] (-> bool)
-  (let [h (object-of b o) a (.asker b)]
-    (and (.known t) (and (>= h 0) (= (ask/ask a ask/EXTENDS (ask/ask a ask/TYPE-OF h 0) (.handle t)) 1)))))
+  (let [k (class-of b o)]
+    (and (.known t) (and (>= k 0) (= (ask/ask (.asker b) ask/EXTENDS k (.handle t)) 1)))))
 
 ;;; checkcast (192) and instanceof (193). Whether the code goes on.
 (defn cast! [(b (ptr Build)) (at i64) (op i64)] (-> bool)
@@ -572,6 +579,7 @@
         r (cir/new-var! f cop/T-I64)]
     (cir/def-var! f r (long! b 0))
     (cir/condbr! f (icmp! b cir/P-EQ o (long! b 0)) on some)
+    (cir/seal! f some)
     (cir/set-block! f some)
     (if (not (.known t))
         (trap! b at (.unresolved-trap (.vm b)))

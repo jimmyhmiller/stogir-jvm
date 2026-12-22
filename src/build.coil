@@ -100,6 +100,7 @@
 (defstruct Whole
   [(objects (ArrayList i64))       ; the references in the words of the data section, by their handles
    (fixed (ArrayList Fixed))       ; the values that are references known now
+   (made (ArrayList Fixed))        ; and those that are objects of just the class of that handle
    (polls (ArrayList Poll))
    (frames (ArrayList Frame))
    (slots (ArrayList Slot))
@@ -111,11 +112,12 @@
 
 (defn whole [(inlining bool)] (-> Whole)
   (let [heap (malloc-allocator)]
-    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
+    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :made (ArrayList::new [Fixed] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
            :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :size 0 :reason "")))
 (defn free-whole! [(w (ptr Whole))] (-> void)
   (free! (field w objects))
   (free! (field w fixed))
+  (free! (field w made))
   (free! (field w polls))
   (free! (field w frames))
   (free! (field w slots)))
@@ -137,6 +139,7 @@
    (after u32)                     ; where it goes on, once this returned; the result is in `result`
    (result u32)
    (receiver u32)                  ; the receiver, which is not null; none if there is none
+   (given (ArrayList u32))         ; by slot, the argument that is there all the while; none if it is not so
    (final-written bool)            ; whether a final field was stored
    (locks (ArrayList Lock))        ; the first `held` of them are held now
    (held i64)
@@ -231,7 +234,10 @@
 
 (defn load [(b (ptr Build)) (i i64) (kind i64)] (-> u32)
   (when (!= (kind-at b i) kind) (panic "local {} has kind {} where one of kind {} is used" i (kind-at b i) kind))
-  (cir/use-var! (.f b) (var-of b i kind)))
+  ; What is always there is so in a loop as well, all of whose rounds are not known yet.
+  (if (and (< i (len (.given b))) (!= (get (.given b) i) (cir/none)))
+      (get (.given b) i)
+      (cir/use-var! (.f b) (var-of b i kind))))
 
 (defn store! [(b (ptr Build)) (i i64) (kind i64) (v u32)] (-> void)
   (cir/def-var! (.f b) (var-of b i kind) v)
@@ -308,6 +314,7 @@
         no (cir/new-block! f)]
     (when cold (cir/mark-cold! f no))
     (cir/condbr! f c yes no)
+    (cir/seal! f yes)
     (cir/set-block! f yes)
     no))
 
@@ -352,6 +359,20 @@
     (for [x (.fixed (.whole b))] (when (= (.value x) r) (set! found (.handle x))))
     found))
 
+;;; `v` is an object of just the class `type`.
+(defn is-one-of! [(b (ptr Build)) (v u32) (type i64)] (-> void)
+  (push! (field (.whole b) made) (Fixed :value (cir/resolve (.f b) v) :handle type)))
+
+;;; The class the object `v` is of, no other, or -1 if that is not known.
+(defn class-of [(b (ptr Build)) (v u32)] (-> i64)
+  (let [r (cir/resolve (.f b) v)
+        h (object-of b v)
+        (mut found) -1]
+    (if (>= h 0)
+        (ask/ask (.asker b) ask/TYPE-OF h 0)
+        (do (for [x (.made (.whole b))] (when (= (.value x) r) (set! found (.handle x))))
+            found))))
+
 ;;; ---- memory -------------------------------------------------------------------------------
 
 ;;; What the compile may be told of Java's heap: no length of an array nor class of an object
@@ -378,7 +399,7 @@
   v)
 
 (defn not-null! [(b (ptr Build)) (at i64) (a u32)] (-> void)
-  (when (and (!= (cir/resolve (.f b) a) (.receiver b)) (< (object-of b a) 0))
+  (when (and (!= (cir/resolve (.f b) a) (.receiver b)) (< (class-of b a) 0))
     (check! b at (icmp! b cir/P-NE a (long! b 0)) (.null-trap (.vm b)))))
 
 ;;; ---- calls HotSpot has control in ---------------------------------------------------------

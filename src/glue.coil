@@ -523,7 +523,7 @@
         (mut func) (cir/Func::new)
         f (p/cast (ptr cir/Func) (mut func))
         (mut w) (build/whole inlining)
-        (mut b) (build! c a f (mut m) what (mut w))
+        (mut b) (build! c a f (mut m) what (mut w) 0)
         made (if (= bci -1)
                  (do (compile/begin! (mut b))
                      (barrier! (mut b) vm (.here c))
@@ -538,8 +538,8 @@
     (method/free-method! (mut m))
     r))
 
-(defn build! [(c (ptr Compiler)) (a (ptr ask/Asker)) (f (ptr cir/Func)) (m (ptr method/Method)) (what (ptr build/Vm)) (w (ptr build/Whole))] (-> build/Build)
-  (compile/build f (code/mapping! (.maker c) f 2) (code/tests! (.maker c) f) m what w a (.maker c) (field c names) (.leave c)))
+(defn build! [(c (ptr Compiler)) (a (ptr ask/Asker)) (f (ptr cir/Func)) (m (ptr method/Method)) (what (ptr build/Vm)) (w (ptr build/Whole)) (from i64)] (-> build/Build)
+  (compile/build f (code/mapping! (.maker c) f 2) (code/tests! (.maker c) f) m what w a (.maker c) (field c names) (.leave c) from))
 
 ;;; Code that takes over from the interpreter at `bci`. Of what kinds the locals are there,
 ;;; building the method from its beginning says.
@@ -559,7 +559,7 @@
                   (compile/free-build! b)
                   (build/free-whole! w)
                   (p/store! w (build/whole inlining))
-                  (p/store! b (build! c a f m what w))
+                  (p/store! b (build! c a f m what w bci))
                   (let [from (compile/begin-at! b)]
                     (barrier! b vm (.here c))
                     (let [made (compile/body-at! b bci from (slice entered) held)]

@@ -280,7 +280,8 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 // What a call of a does if the receiver is of just class b, or -1.
                 case CONCRETE: {
-                    ResolvedJavaMethod m = ((ResolvedJavaType) handles.get((int) b)).resolveConcreteMethod(method(a), method(0).getDeclaringClass());
+                    // As the class that calls it may: that of method b >> 32.
+                    ResolvedJavaMethod m = ((ResolvedJavaType) handles.get((int) b)).resolveConcreteMethod(method(a), method(b >> 32).getDeclaringClass());
                     return m == null || m.isAbstract() ? -1 : handle(m);
                 }
                 // How often instruction b of a was done, as far as the interpreter counted; -1 if it did not.
@@ -412,7 +413,7 @@ public final class Glue extends JVMCIServiceLocator {
             switch (what) {
                 case CODE: return method(a).getCode();
                 case SIGNATURE: return method(a).getSignature().toMethodDescriptor().getBytes(StandardCharsets.UTF_8);
-                case NAME: return method(a).format("%H.%n%P").getBytes(StandardCharsets.UTF_8);
+                case NAME: return method(a).format("%H.%n(%P)").getBytes(StandardCharsets.UTF_8);
                 default: throw new IllegalArgumentException("no question " + what);
             }
         }

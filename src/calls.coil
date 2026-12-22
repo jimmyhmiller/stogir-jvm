@@ -107,8 +107,9 @@
       (free! (mut code))
       (cond (= k bc/VOID) (cir/none) (= k bc/INT) (op1! b cop/OP-TRUNC cop/T-I32 v 0) (= k bc/OBJECT) (tracked! b v) :else v))))
 
-;;; Where the ways a call goes meet; none yet if none goes on.
-(defstruct Joining [(block u32)])
+;;; Where the ways a call goes meet; none yet if none goes on. And the class, no other, of
+;;; the object that is given back there, or -1 if that is not known.
+(defstruct Joining [(block u32) (type i64)])
 (defn meet! [(b (ptr Build)) (m (mut Joining)) (result u32) (v u32)] (-> void)
   (when (= (.block m) (cir/none)) (set! (.block m) (cir/new-block! (.f b))))
   (when (!= v (cir/none)) (cir/def-var! (.f b) result v))
