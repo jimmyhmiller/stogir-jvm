@@ -244,7 +244,7 @@
    (loops loops/Loops)             ; of those blocks
    (rounds (ArrayList rounds/Rounds)) ; by block, the heads of a loop that has a budget, once made
    (leaves (ArrayList u32))        ; and the block that leaves from there; none if there is none
-   (holding (ArrayList bool))      ; and whether a method was inlined in it that has a loop
+   (holding (ArrayList i64))       ; and how many loops deep what was inlined in it is
    (unwritten (ArrayList Unwritten))  ; blocks made, to be written once the one being written ends
    (edges (ArrayList Edge))        ; and once the block they go to is begun
    (direct (ArrayList bool))       ; by bci, whether something goes straight to the block there

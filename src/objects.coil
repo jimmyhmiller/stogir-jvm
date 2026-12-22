@@ -173,7 +173,12 @@
 
 ;;; ---- arrays ------------------------------------------------------------------------
 
+;;; How long an array is; one that is always the same is as long as it is now.
 (defn length! [(b (ptr Build)) (a u32)] (-> u32)
+  (let [known (object-of b a)
+        n (if (< known 0) -1 (ask/ask (.asker b) ask/LENGTH known 0))]
+    (if (>= n 0) (int! b n) (read-length! b a))))
+(defn read-length! [(b (ptr Build)) (a u32)] (-> u32)
   (op1! b cop/OP-TRUNC cop/T-I32
         (certified! b (cir/load-mem! (.f b) cop/T-I64 a (.length-offset (.vm b)) 4 true) LENGTHS 4 (| READS (| KEPT THERE))) 0))
 

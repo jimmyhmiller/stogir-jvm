@@ -431,7 +431,11 @@ public final class Glue extends JVMCIServiceLocator {
                     throw new IllegalStateException("no cache in " + t);
                 }
                 // How long the array a is.
-                case LENGTH: return reflection().readArrayLength((JavaConstant) handles.get((int) a));
+                // How long the array a is, or -1 if that is no array.
+                case LENGTH: {
+                    Integer n = reflection().readArrayLength((JavaConstant) handles.get((int) a));
+                    return n == null ? -1 : n;
+                }
                 // The int that is element b of the array a now.
                 // Element b of the array a, if that stays as it is now that it is not null: the
                 // JDK says so of what some of its fields have (@Stable). Or -1.
@@ -674,7 +678,7 @@ public final class Glue extends JVMCIServiceLocator {
             String dump = System.getProperty("stogir.dump");
             if (dump != null) {
                 try {
-                    java.nio.file.Files.write(java.nio.file.Path.of(dump, m.format("%H.%n").replace('/', '.') + ".bin"), code);
+                    java.nio.file.Files.write(java.nio.file.Path.of(dump, dumped(m, request.getEntryBCI()) + ".bin"), code);
                 } catch (java.io.IOException e) {
                     throw new RuntimeException(e);
                 }
@@ -689,17 +693,21 @@ public final class Glue extends JVMCIServiceLocator {
             jdk.vm.ci.code.InstalledCode there = runtime.getHostJVMCIBackend().getCodeCache().installCode(m, nm, null, null, true);
             // Not that of a loop: calls do not go there.
             if (request.getEntryBCI() < 0) sizes.put(m, running);
-            if (dump != null) placed(dump, m, there.getStart(), code.length);
+            if (dump != null) placed(dump, dumped(m, request.getEntryBCI()), there.getStart(), code.length);
         }
 
         /** How many bytes each method's own code is but for its traps, for as long as the class is there. */
         static final java.util.Map<HotSpotResolvedJavaMethod, Integer> sizes = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
         /** For tools/hot.py: where each method's code is, and its file. */
-        static synchronized void placed(String dump, HotSpotResolvedJavaMethod m, long start, int size) {
+        /** What a method's code is called there: that entered in a loop is another than its own. */
+        static String dumped(HotSpotResolvedJavaMethod m, int entry) {
+            return m.format("%H.%n").replace('/', '.') + (entry < 0 ? "" : "@" + entry);
+        }
+        static synchronized void placed(String dump, String name, long start, int size) {
             try {
                 java.nio.file.Files.writeString(java.nio.file.Path.of(dump, "placed.txt"),
-                    start + " " + size + " " + m.format("%H.%n").replace('/', '.') + "\n",
+                    start + " " + size + " " + name + "\n",
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
             } catch (java.io.IOException e) {
                 throw new RuntimeException(e);

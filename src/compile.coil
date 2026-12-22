@@ -165,13 +165,18 @@
 
 ;;; How many rounds a loop with no other in it goes between polls: as many as C2 strip
 ;;; mines a loop by (LoopStripMiningIter).
+;;; One with others in it, but none in those, goes fewer; and one with more than that none.
 (const BUDGET 1000)
+(const OUTER-BUDGET 20)
+(defn budget-of [(b (ptr Build)) (k i64)] (-> i64)
+  (let [height (max (loops/height (field b loops) k) (+ (get (.holding b) k) 1))]
+    (cond (= height 1) BUDGET (= height 2) OUTER-BUDGET :else 1)))
 
 (defn block-of [(b (ptr Build)) (bci i64)] (-> i64) (get (.block-at b) bci))
 
 ;;; Whether the loop whose head is at `bci` polls once in so many rounds (jit/rounds.coil).
 (defn budgeted? [(b (ptr Build)) (bci i64)] (-> bool)
-  (and (.reducible (.loops b)) (and (loops/innermost? (field b loops) (block-of b bci)) (not (joins/peel? b bci)))))
+  (and (.reducible (.loops b)) (and (loops/head? (field b loops) (block-of b bci)) (not (joins/peel? b bci)))))
 
 ;;; Whether to `bci` is from the first round of a loop, written on its own, to those after it.
 (defn after-first? [(b (ptr Build)) (bci i64)] (-> bool) (and (= bci (.peeling b)) (get (.begun b) bci)))
@@ -190,27 +195,30 @@
 
 ;;; The outer head of the loop at `bci`: from it, too, the interpreter can go on there.
 (defn write-head! [(b (ptr Build)) (r rounds/Rounds) (bci i64)] (-> void)
-  (if (= (.loop-trap (.vm b)) 0)
+  (if (or (= (.loop-trap (.vm b)) 0) (not (loops/innermost? (field b loops) (block-of b bci))))
       (rounds/enter! (.f b) r)
       (let [leave (rounds/enter-or-leave! (.f b) r)]
         (cir/set-block! (.f b) leave)
         (trap! b bci (.loop-trap (.vm b)))
         (set! (field b leaves) (block-of b bci) leave))))
 
-;;; What a method inlined at `at` with a loop in it makes of the loops that call is in: none
-;;; is innermost any more, here or in what called this.
-(defn holds-loop! [(b (ptr Build)) (at i64)] (-> void)
-  (let [head (loops/within (field b loops) (block-of b at))]
-    (when (>= head 0) (set! (field b holding) head true))
-    (when (inlined? b) (holds-loop! (.caller b) (.call-at b)))))
+;;; What a method inlined at `at` with loops `height` deep makes of the loops that call is in:
+;;; none is innermost any more, here or in what called this.
+(defn holds-loop! [(b (ptr Build)) (at i64) (height i64)] (-> void)
+  (let [(mut head) (loops/within (field b loops) (block-of b at)) (mut below) height]
+    (while (>= head 0)
+      (set! (field b holding) head (max (get (.holding b) head) below))
+      (set! below (+ below 1))
+      (set! head (loops/outer (field b loops) head)))
+    (when (inlined? b) (holds-loop! (.caller b) (.call-at b) below))))
 
-;;; The loops with a budget, now that all that is in them is there: one with another in it
-;;; polls every round after all, and the others are tested before their rounds.
+;;; The loops with a budget, now that all that is in them is there, and so what it is: those
+;;; with no other in them are tested before their rounds.
 (defn give-loops! [(b (ptr Build))] (-> void)
   (for [k (range 0 (len (.rounds b)))]
     (let [r (get (.rounds b) k) leave (get (.leaves b) k)]
       (cond (= (.outer r) (cir/none)) (do)
-            (get (.holding b) k) (rounds/poll-each! (.f b) r)
+            (!= (budget-of b k) BUDGET) (rounds/budget! (.f b) r (budget-of b k))
             (!= leave (cir/none)) (cir-rounds/loop! (.tests b) (.outer r) (.inner r) leave BUDGET)
             :else (do)))))
 
@@ -585,7 +593,7 @@
         (when (and (= i 0) (not (.static what))) (set! (.receiver c) (cir/resolve f v)))
         (set! slot (+ slot (bc/slots k)))))
     (free! (mut written))
-    (when (loops/any? (field (mut c) loops)) (holds-loop! b (.at s)))
+    (when (loops/any? (field (mut c) loops)) (holds-loop! b (.at s) (max 1 (loops/highest (field (mut c) loops)))))
     (let [to (len (.bounds (.whole b)))]
       (body! (mut c))
       (forget! b n to))
@@ -779,7 +787,7 @@
                        :vars (ArrayList::new [u32] heap) :kinds (bc/kinds c) :work (ArrayList::new [i64] heap)
                        :lands lands :block-at block-at :loops method-loops
                        :rounds (ArrayList::new [rounds/Rounds] heap) :leaves (ArrayList::new [u32] heap)
-                       :holding (ArrayList::new [bool] heap) :unwritten (ArrayList::new [Unwritten] heap)
+                       :holding (ArrayList::new [i64] heap) :unwritten (ArrayList::new [Unwritten] heap)
                        :edges (ArrayList::new [Edge] heap) :direct (ArrayList::new [bool] heap)
                        :begun (ArrayList::new [bool] heap) :carried (ArrayList::new [Carried] heap)
                        :peeling -1 :before 0 :peeled (ArrayList::new [i64] heap) :round 0)]
@@ -790,7 +798,7 @@
     (for [_ (range 0 (* w 5))] (push! (mut (.vars b)) (cir/none)))
     (for [_ (range 0 (.count method-loops))]
       (push! (mut (.leaves b)) (cir/none))
-      (push! (mut (.holding b)) false)
+      (push! (mut (.holding b)) 0)
       (push! (mut (.rounds b)) (rounds/Rounds :outer (cir/none) :inner (cir/none) :left (cir/none) :budget (cir/none))))
     b))
 
