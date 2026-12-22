@@ -14,5 +14,6 @@ if [[ ${1:-all} != coil ]]; then
     cp META-INF/services/* build/classes/META-INF/services/
 fi
 if [[ ${1:-all} != java ]]; then
-    coil build src/glue.coil --shared -O2 -o "build/libstogir-jvm.$library"
+    # Optimized: with -O2 alone coil takes its quick backend, and this compiles half as fast.
+    coil build src/glue.coil --shared --release -o "build/libstogir-jvm.$library"
 fi
