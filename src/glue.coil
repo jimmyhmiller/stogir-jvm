@@ -38,21 +38,41 @@
 
 (export-c [on-load :as "JNI_OnLoad"] [compile-method :as "Java_stogir_Glue_compile"])
 
-;;; One compile at a time: Stogir's Maker is for one thread.
+;;; What a compile works in, for one thread at a time, as Stogir's Maker is. HotSpot compiles
+;;; on several threads: each takes one that is idle, or a new one if none is.
 (defstruct Compiler
-  [(lock sync/Mutex)
-   (maker (ptr code/Maker))
+  [(maker (ptr code/Maker))
    (here u32)                      ; the symbol for where the entry barrier is
    (leave u32)                     ; and for where an exception leaves the method
    (names (ArrayList u32))         ; and for the words of the data section
    (stubs stubs/Stubs)             ; made with the first method, as is what follows
    (intrinsics (ArrayList build/Known))])
-(def compiler (var-static (ptr Compiler) (p/cast (ptr Compiler) 0)))
+(defstruct Pool [(lock sync/Mutex) (idle (ArrayList (ptr Compiler)))])
+(def pool (var-static (ptr Pool) (p/cast (ptr Pool) 0)))
 
 (defn on-load [(vm (ptr u8)) (reserved (ptr u8))] (-> i32)
+  (let [q (box! (malloc-allocator) Pool (zeroed Pool))]
+    (sync/Mutex::init (field q lock))
+    (set! (.idle q) (ArrayList::new [(ptr Compiler)] (malloc-allocator)))
+    (set pool q)
+    (: 0x00010008 i32)))
+
+(defn take! [(q (ptr Pool))] (-> (ptr Compiler))
+  (sync/Mutex::lock! (field q lock))
+  (let [idle (pop! (field q idle))]
+    (sync/Mutex::unlock! (field q lock))
+    (match idle
+      (Some [c] c)
+      (None [] (new-compiler)))))
+
+(defn give-back! [(q (ptr Pool)) (c (ptr Compiler))] (-> void)
+  (sync/Mutex::lock! (field q lock))
+  (push! (field q idle) c)
+  (sync/Mutex::unlock! (field q lock)))
+
+(defn new-compiler [] (-> (ptr Compiler))
   (let [c (box! (malloc-allocator) Compiler (zeroed Compiler))
         m (code/maker)]
-    (sync/Mutex::init (field c lock))
     (set! (.maker c) m)
     ; HotSpot keeps the heap base in x27 and the thread in x28.
     (code/reserve! m (| (<< 1 27) (<< 1 28)))
@@ -62,8 +82,7 @@
     (set! (.here c) (code/name! m "here" 0))
     (set! (.leave c) (code/name! m "leave" 0))
     (set! (.names c) (ArrayList::new [u32] (malloc-allocator)))
-    (set compiler c)
-    (: 0x00010008 i32)))
+    c))
 
 ;;; ---- what HotSpot says -----------------------------------------------------------------
 
@@ -464,13 +483,12 @@
 ;;; ---- the compile ------------------------------------------------------------------------
 
 (defn compile-method [(env (ptr u8)) (class u64) (request u64)] (-> u64)
-  (let [c (get compiler)
-        e (jni/Env :env env)
-        (mut a) (ask/asker e request)]
-    (sync/Mutex::lock! (field c lock))
-    (let [r (compile-locked c (mut a))]
-      (sync/Mutex::unlock! (field c lock))
-      r)))
+  (let [q (get pool)
+        c (take! q)
+        (mut a) (ask/asker (jni/Env :env env) request)
+        r (compile-in c (mut a))]
+    (give-back! q c)
+    r))
 
 ;;; STOGIR_JVM_CIR: print each method's CIR, before it is finished and once its loops are done.
 (extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
@@ -482,7 +500,7 @@
       (do))))
 (extern write :cc (cc/NativeCc::C) [i32 (ptr u8) i64] (-> i64))
 
-(defn compile-locked [(c (ptr Compiler)) (a (ptr ask/Asker))] (-> u64)
+(defn compile-in [(c (ptr Compiler)) (a (ptr ask/Asker))] (-> u64)
   (let [why (unready a)]
     (if (> (len why) 0)
         (do (ask/named a ask/DECLINE why) 0)
