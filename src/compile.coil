@@ -356,16 +356,74 @@
         (mut targets) (ArrayList::new [i64] heap)
         (mut values) (ArrayList::new [u64] heap)
         (mut blocks) (ArrayList::new [u32] heap)
-        key (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32)]
+        before (depth b)
+        key (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32)
+        after (depth b)]
     (bc/switch-targets (code-of b) at (mut targets))
-    (let [default (way! b at (get targets 0))]
-      (for [k (range 0 (/ (- (len targets) 1) 2))]
-        (push! (mut values) (p/cast u64 (get targets (+ 1 (* 2 k)))))
-        (push! (mut blocks) (way! b at (get targets (+ 2 (* 2 k))))))
-      (cir/switch! f key default (p/cast (ptr (ArrayList u64)) (mut values)) (p/cast (ptr (ArrayList u32)) (mut blocks))))
+    (let [n (/ (- (len targets) 1) 2)
+          (mut counts) (ArrayList::new [i64] heap)
+          (mut went) (ArrayList::new [i64] heap)
+          all (switched! b at n (mut counts))
+          (mut default) (cir/none)
+          (mut left) (cir/none)
+          (mut guess) 0]
+      ; Those it never went to, though it was come to often, are left to the interpreter.
+      (for [k (range 0 (+ n 1))] (push! (mut went) (went-to (slice counts) (slice targets) k)))
+      (when (>= all SEEN) (set! guess (switch-guess b at (slice went))))
+      (for [k (range 0 (+ n 1))]
+        (let [to (get targets (* 2 k))
+              out (and (!= guess 0) (= (get went k) 0))]
+          (when (and out (= left (cir/none)))
+            (set! left (cir/new-block! f))
+            (cir/mark-cold! f left))
+          (when (and (> (get went k) 0) (and (< (get went k) FEW) (< (* (get went k) RARE) all))) (push! (field b rare) to))
+          (let [way (if out left (way! b at to))]
+            (if (= k 0)
+                (set! default way)
+                (do (push! (mut values) (p/cast u64 (get targets (- (* 2 k) 1))))
+                    (push! (mut blocks) way))))))
+      (cir/switch! f key default (p/cast (ptr (ArrayList u64)) (mut values)) (p/cast (ptr (ArrayList u32)) (mut blocks)))
+      (when (!= left (cir/none))
+        (enter! f left)
+        ; The interpreter does the switch, and so finds what it goes by.
+        (set! (.depth (field b kinds)) before)
+        (wrong! b at (.never-trap (.vm b)) guess)
+        (set! (.depth (field b kinds)) after))
+      (free! (mut counts))
+      (free! (mut went)))
     (free! (mut targets))
     (free! (mut values))
     (free! (mut blocks))))
+
+;;; How often the switch at `at` went by its default and by each of its `n` cases, into
+;;; `counts`; and all of them, less than 0 if nobody counted.
+(defn switched! [(b (ptr Build)) (at i64) (n i64) (counts (mut (ArrayList i64)))] (-> i64)
+  (let [(mut all) 0]
+    (for [k (range 0 (+ n 1))]
+      ; HotSpot has the default last.
+      (let [went (ask/ask (.asker b) ask/SWITCHED (.handle (.method b)) (+ (* at 65536) (if (= k 0) n (- k 1))))]
+        (push! (mut counts) went)
+        (set! all (+ all went))))
+    all))
+
+;;; How often it went where case `k` goes, by whichever case.
+(defn went-to [(counts (slice i64)) (targets (slice i64)) (k i64)] (-> i64)
+  (let [(mut all) 0]
+    (for [j (range 0 (len counts))]
+      (when (= (get targets (* 2 j)) (get targets (* 2 k))) (set! all (+ all (get counts j)))))
+    all))
+
+;;; The guess that the switch at `at` goes only where it `went`, or 0 if it is not to be made.
+;;; Each time it goes somewhere new it is another guess: a method that interprets something
+;;; else than before goes on having only what it needs, but not without end.
+(const SWITCHES 128)             ; and up, by how many ways were gone: what the guess is about
+(const TRIES 12)
+(defn switch-guess [(b (ptr Build)) (at i64) (went (slice i64))] (-> i64)
+  (let [(mut ways) 0]
+    (for [w went] (when (> w 0) (set! ways (+ ways 1))))
+    (if (or (= ways (len went)) (>= (ask/ask (.asker b) ask/LEFT (.handle (.method b)) UNREACHED) TRIES))
+        0
+        (guess b at (+ SWITCHES (min ways 127))))))
 
 ;;; Where a switch at `at` goes for `to`: each way that may poll on its own edge.
 (defn way! [(b (ptr Build)) (at i64) (to i64)] (-> u32) (target! b at to))

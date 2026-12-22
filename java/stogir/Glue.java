@@ -165,7 +165,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50, GUESS = 51, HOLDS = 52;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50, GUESS = 51, HOLDS = 52, SWITCHED = 53;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -175,6 +175,9 @@ public final class Glue extends JVMCIServiceLocator {
         public long ask(int what, long a, long b) {
             for (;;) try { return askOnce(what, a, b); } catch (OutOfMemoryError e) { waitForRoom(); }
         }
+        // What the last switch asked of was seen to do.
+        private long switchOf = -1, switchAt, switchAll;
+        private double[] switchWent;
         private long askOnce(int what, long a, long b) {
             switch (what) {
                 case ENTRY_BCI: return request.getEntryBCI();
@@ -370,6 +373,20 @@ public final class Glue extends JVMCIServiceLocator {
                     if (there < 0 || all <= 0) return -1;
                     long went = Math.round(there * all);
                     return (b & 1) == 1 ? went : all - went;
+                }
+                // How often the switch at b >> 16 in a went by its case b & 65535, and after the last its
+                // default, as far as the interpreter counted; -1 if it did not.
+                case SWITCHED: {
+                    if (switchOf != a || switchAt != b >> 16) {
+                        jdk.vm.ci.meta.ProfilingInfo p = method(a).getProfilingInfo();
+                        switchOf = a;
+                        switchAt = b >> 16;
+                        switchWent = p.getSwitchProbabilities((int) (b >> 16));
+                        switchAll = p.getExecutionCount((int) (b >> 16));
+                    }
+                    int k = (int) (b & 65535);
+                    if (switchWent == null || switchAll <= 0 || k >= switchWent.length) return -1;
+                    return switchWent[k] <= 0 ? 0 : Math.max(1, Math.round(switchWent[k] * switchAll));
                 }
                 // Method a goes into the code (b 0); how many did (1).
                 case INLINED: {
