@@ -37,6 +37,7 @@
 (const INSTANCE 18)  ; whether an object is of a class given so
 (const NOTHING 19)
 (const FIXED 20)     ; whether the reference is known now
+(const ODDS 22)      ; what is given, 0 or 1, of which there are counts so far: made in compile.coil
 (const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
 
 (defn table! [(a (ptr ask/Asker))] (-> (ArrayList Known))
@@ -102,6 +103,7 @@
       (known! (mut t) a m ".currentCarrierThread()Ljava/lang/Thread;" THREAD 0 (ask/needed a ask/FIELD "JavaThread::_threadObj"))
       (known! (mut t) a m ".onSpinWait()V" NOTHING 0 0))
     (known! (mut t) a "java/lang/invoke/MethodHandleImpl" ".isCompileConstant(Ljava/lang/Object;)Z" FIXED 0 0)
+    (known! (mut t) a "java/lang/invoke/MethodHandleImpl" ".profileBoolean(Z[I)Z" ODDS 0 0)
     (known! (mut t) a "java/lang/Class" ".isInstance(Ljava/lang/Object;)Z" INSTANCE 0 0)
     (let [referent (ask/needed a ask/OFFSET "java.lang.ref.Reference.referent")]
       (known! (mut t) a "java/lang/ref/Reference" ".refersTo0(Ljava/lang/Object;)Z" REFERS 0 referent)
@@ -151,7 +153,7 @@
 
 (defn done! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut calls/Joining)) (result u32)] (-> bool)
   (let [i (found b h)]
-    (if (< i 0)
+    (if (or (< i 0) (odds? b h))
         false
         (let [k (get (.intrinsics (.vm b)) i)
               how (.how k)]
@@ -163,6 +165,10 @@
                 (= how INSTANCE) (instance! b s h (mut m) result)
                 :else (calls/meet! b (mut m) result (simple! b s k)))
           true))))
+
+;;; Whether the method `h` only gives back what it is given and counts it.
+(defn odds? [(b (ptr Build)) (h i64)] (-> bool)
+  (let [i (found b h)] (and (>= i 0) (= (.how (get (.intrinsics (.vm b)) i)) ODDS))))
 
 (defn arg [(s (ptr calls/Site)) (i i64)] (-> u32) (get (.values s) i))
 

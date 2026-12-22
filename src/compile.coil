@@ -30,7 +30,7 @@
 (import "jvm.locks" :as locks)
 (import "jvm.method" :as method)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [enter! Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! not-null! check! trap! poll! local-kind liveness! successors!])
+(import "jvm.build" :use [enter! Build STATIC SPECIAL VIRTUAL INTERFACE value-kind? Lock caught? leaf-call! leaf-value! words wanted? Vm Whole inlined? Slot Poll Unwritten NOTHING code-of locals width declined? decline! type-of tracked! depth drop! give! take! load store! shuffle! peek int! long! float-bits! double-bits! float! double! op2! op1! icmp! fcmp! as-int! word! thread! object! object-of is-one-of! odds-of number-of Odds not-null! check! trap! poll! local-kind liveness! successors!])
 
 ;;; ---- operations --------------------------------------------------------
 
@@ -98,8 +98,13 @@
   (let [kind (if (= (% (- op 126) 2) 0) bc/INT bc/LONG)
         o (cond (< op 128) cop/OP-AND (< op 130) cop/OP-OR :else cop/OP-XOR)
         y (take! b kind)
-        x (take! b kind)]
-    (give! b kind (op2! b o kind x y))))
+        x (take! b kind)
+        odds (odds-of b x)
+        n (number-of b x -1)]
+    ; The low bit of what is 0 or 1 is itself, and still what was counted.
+    (give! b kind (if (and (= op 126) (and (= (number-of b y -1) 1) (or (= n 0) (or (= n 1) (> (+ (.no odds) (.yes odds)) 0)))))
+                      x
+                      (op2! b o kind x y)))))
 
 (defn negate! [(b (ptr Build)) (op i64)] (-> void)
   (let [kind (arithmetic-kind op 116)
@@ -239,12 +244,15 @@
 ;;; values on the stack still. A way it never went, though it was come to often, is left to
 ;;; the interpreter, which does the branch again and counts it: then the code is made anew.
 (defn branch! [(b (ptr Build)) (at i64) (n i64) (c u32)] (-> void)
+  (let [h (.handle (.method b))]
+    (branch-counted! b at n c (ask/ask (.asker b) ask/WENT h (+ (* 2 at) 1)) (ask/ask (.asker b) ask/WENT h (* 2 at)))))
+
+;;; The same if it went to its target `there` times and on `past` times so far.
+(defn branch-counted! [(b (ptr Build)) (at i64) (n i64) (c u32) (there i64) (past i64)] (-> void)
   (let [f (.f b)
         h (.handle (.method b))
         to (bc/target (code-of b) at)
-        on (bc/next-at (code-of b) at)
-        there (ask/ask (.asker b) ask/WENT h (+ (* 2 at) 1))
-        past (ask/ask (.asker b) ask/WENT h (* 2 at))]
+        on (bc/next-at (code-of b) at)]
     (cond (and (= there 0) (never? b at to past)) (only! b at n (cir/op2! f cop/OP-ICMP cop/T-I64 c (long! b 0) cir/P-EQ 0) on)
           (and (= past 0) (never? b at on there)) (only! b at n c to)
           :else (do (for [_ (range 0 n)] (drop! b))
@@ -339,12 +347,40 @@
 
 ;;; The call `s`, one way or another. Whether the code goes on after it.
 (defn made! [(b (ptr Build)) (s (ptr calls/Site))] (-> bool)
-  (if (.nothing (.callee s))
-      (do (calls/begun! b s) true)
+  (cond
+    (.nothing (.callee s)) (do (calls/begun! b s) true)
+    (intrinsics/odds? b (.handle (.callee s))) (odds! b s)
+    :else
       (let [(mut plan) (inlining/plan b s)
             on (go-ways! b s (mut plan))]
         (free! (mut (.ways plan)))
         on)))
+
+;;; The call `s` of a method that gives back the 0 or 1 it is given and counts it, in an
+;;; array: those counts are what is known of it, for the branch that follows, and no longer
+;;; kept. What never came so far is left to the interpreter, which counts it.
+(defn odds! [(b (ptr Build)) (s (ptr calls/Site))] (-> bool)
+  (let [a (.asker b)
+        x (get (.values s) 0)
+        counts (object-of b (get (.values s) 1))
+        no (if (< counts 0) 0 (ask/ask a ask/HELD-ELEMENT counts 0))
+        yes (if (< counts 0) 0 (ask/ask a ask/HELD-ELEMENT counts 1))
+        left (ask/ask a ask/LEFT (.handle (.method b)) UNREACHED)]
+    (cond (< counts 0) (let [(mut plan) (inlining/plan b s)
+                             on (go-ways! b s (mut plan))]
+                         (free! (mut (.ways plan)))
+                         on)
+          (and (< left TOO-MANY) (= (+ no yes) 0)) (do (trap! b (.at s) (.never-trap (.vm b))) false)
+          (and (< left TOO-MANY) (or (= no 0) (= yes 0)))
+            (let [always (if (= no 0) 1 0)]
+              (check! b (.at s) (icmp! b cir/P-EQ x (int! b always)) (.never-trap (.vm b)))
+              (calls/begun! b s)
+              (give! b bc/INT (int! b always))
+              true)
+          :else (do (calls/begun! b s)
+                    (push! (field (.whole b) odds) (Odds :value (cir/resolve (.f b) x) :no no :yes yes))
+                    (give! b bc/INT x)
+                    true))))
 
 ;;; The call by each way it may go, and on where they meet.
 (defn go-ways! [(b (ptr Build)) (s (ptr calls/Site)) (plan (ptr inlining/Plan))] (-> bool)
@@ -473,10 +509,13 @@
       (and (>= op bc/I2L) (<= op bc/I2S)) (convert! b op)
       (and (>= op bc/LCMP) (<= op bc/DCMPG)) (compare! b op)
       (and (>= op bc/IFEQ) (<= op bc/IFLE))
-        (let [x (peek b 0 bc/INT) p (int-predicate (- op bc/IFEQ)) v (p/load (cir/val (.f b) (cir/resolve (.f b) x)))]
-          (if (and (= (cast i64 (.op v)) cop/OP-CONST) (or (= p cir/P-EQ) (= p cir/P-NE)))
-              (goes! b at 1 (= (= (.imm v) 0) (= p cir/P-EQ)))
-              (branch! b at 1 (icmp! b p x (int! b 0))))
+        (let [x (peek b 0 bc/INT) p (int-predicate (- op bc/IFEQ)) v (p/load (cir/val (.f b) (cir/resolve (.f b) x)))
+              odds (odds-of b x)
+              equal (= p cir/P-EQ)]
+          (cond (and (= (cast i64 (.op v)) cop/OP-CONST) (or equal (= p cir/P-NE))) (goes! b at 1 (= (= (.imm v) 0) equal))
+                (and (> (+ (.no odds) (.yes odds)) 0) (or equal (= p cir/P-NE)))
+                  (branch-counted! b at 1 (icmp! b p x (int! b 0)) (if equal (.no odds) (.yes odds)) (if equal (.yes odds) (.no odds)))
+                :else (branch! b at 1 (icmp! b p x (int! b 0))))
           (set! on false))
       (and (>= op bc/IF-ICMPEQ) (<= op 164))
         (let [y (peek b 0 bc/INT) x (peek b 1 bc/INT)] (branch! b at 2 (icmp! b (int-predicate (- op bc/IF-ICMPEQ)) x y)) (set! on false))

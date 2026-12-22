@@ -20,6 +20,8 @@
 (const GET-BYTE-ARRAY-REGION 200)
 (const SET-BYTE-ARRAY-REGION 208)
 (const SET-LONG-ARRAY-REGION 212)
+(const EXCEPTION-DESCRIBE 16)
+(const EXCEPTION-CLEAR 17)
 (const DELETE-LOCAL-REF 23)
 (const EXCEPTION-CHECK 228)
 
@@ -43,7 +45,9 @@
 (defn failed? [(e Env)] (-> bool)
   (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8)] u8) (entry e EXCEPTION-CHECK))] (!= (f (.env e)) (: 0 u8))))
 (defn sure! [(e Env) (what String)] (-> void)
-  (when (failed? e) (panic "the glue threw an exception: {}" what)))
+  (when (failed? e)
+    (let [describe (p/cast (fnptr (cc/NativeCc::C) [(ptr u8)] void) (entry e EXCEPTION-DESCRIBE))] (describe (.env e)))
+    (panic "the glue threw an exception: {}" what)))
 
 (defn call-long [(e Env) (o u64) (m u64) (args (slice u64))] (-> i64)
   (let [f (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 u64 (ptr u64)] i64) (entry e CALL-LONG-METHOD-A))
@@ -71,16 +75,27 @@
     (forget! e array)
     out))
 
+;;; An array of `n`, made by JNI's function `how`. If the program has filled the heap, once
+;;; there is room again (as Request.waitForRoom has it).
+(defn new-array! [(e Env) (how i64) (n i64)] (-> u64)
+  (let [new (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) i32] u64) (entry e how))
+        clear (p/cast (fnptr (cc/NativeCc::C) [(ptr u8)] void) (entry e EXCEPTION-CLEAR))
+        (mut a) (new (.env e) (cast i32 n))]
+    (while (= a 0)
+      (clear (.env e))
+      (usleep 10000)
+      (set! a (new (.env e) (cast i32 n))))
+    a))
+(extern usleep :cc (cc/NativeCc::C) [i32] (-> i32))
+
 (defn byte-array [(e Env) (bytes (slice u8))] (-> u64)
-  (let [new (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) i32] u64) (entry e NEW-BYTE-ARRAY))
-        set (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u8)] void) (entry e SET-BYTE-ARRAY-REGION))
-        a (new (.env e) (cast i32 (len bytes)))]
+  (let [set (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u8)] void) (entry e SET-BYTE-ARRAY-REGION))
+        a (new-array! e NEW-BYTE-ARRAY (len bytes))]
     (when (> (len bytes) 0) (set (.env e) a 0 (cast i32 (len bytes)) (data bytes)))
     a))
 
 (defn long-array [(e Env) (words (slice u64))] (-> u64)
-  (let [new (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) i32] u64) (entry e NEW-LONG-ARRAY))
-        set (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u64)] void) (entry e SET-LONG-ARRAY-REGION))
-        a (new (.env e) (cast i32 (len words)))]
+  (let [set (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) u64 i32 i32 (ptr u64)] void) (entry e SET-LONG-ARRAY-REGION))
+        a (new-array! e NEW-LONG-ARRAY (len words))]
     (when (> (len words) 0) (set (.env e) a 0 (cast i32 (len words)) (data words)))
     a))

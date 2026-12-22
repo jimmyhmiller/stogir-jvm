@@ -109,6 +109,9 @@ public final class Glue extends JVMCIServiceLocator {
                 if (made == null) return HotSpotCompilationRequestResult.failure(q.reason, q.retry);
                 q.install(made);
                 return HotSpotCompilationRequestResult.success(0);
+            } catch (jdk.vm.ci.code.BailoutException t) {
+                // Something it was assumed of changed meanwhile: then it is compiled again.
+                return HotSpotCompilationRequestResult.failure(t.toString(), !t.isPermanent());
             } catch (Throwable t) {
                 return HotSpotCompilationRequestResult.failure(t.toString(), false);
             }
@@ -134,12 +137,18 @@ public final class Glue extends JVMCIServiceLocator {
 
         HotSpotResolvedJavaMethod method(long h) { return (HotSpotResolvedJavaMethod) handles.get((int) h); }
 
+        // The compiler works in the program's heap, which that may have filled: there is room
+        // again, or the program ends of it, as it would have without a compiler.
+        static void waitForRoom() {
+            unsafe.park(false, 10_000_000);    // Thread.sleep makes an object.
+        }
+
         // What the compiler asks, by number (src/glue.coil).
         static final int ENTRY_BCI = 1, MAX_LOCALS = 2, MAX_STACK = 3, IS_STATIC = 4, HANDLERS = 5, ID = 6, SYNCHRONIZED = 7,
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -147,6 +156,9 @@ public final class Glue extends JVMCIServiceLocator {
         static final int FIELD = 1, CONSTANT = 2, ADDRESS = 3, FLAG = 4, DECLINE = 5, RETRY = 6, PRINT = 7, INTRINSIC = 8, OFFSET = 9;
 
         public long ask(int what, long a, long b) {
+            for (;;) try { return askOnce(what, a, b); } catch (OutOfMemoryError e) { waitForRoom(); }
+        }
+        private long askOnce(int what, long a, long b) {
             switch (what) {
                 case ENTRY_BCI: return request.getEntryBCI();
                 case MAX_LOCALS: return method(a).getMaxLocals();
@@ -352,6 +364,8 @@ public final class Glue extends JVMCIServiceLocator {
                     JavaConstant c = reflection().readFieldValue(f, o);
                     return c == null || (!f.isFinal() && c.isDefaultForKind()) ? -1 : handle(c);
                 }
+                // The int that is element b of the array a now.
+                case HELD_ELEMENT: return reflection().readArrayElement((JavaConstant) handles.get((int) a), (int) b).asInt();
                 // Of such a value (b 0) whether it is a number (1), null (2) or an object (3); (1) its bits.
                 case HELD_FACT: {
                     JavaConstant c = (JavaConstant) handles.get((int) a);
@@ -419,6 +433,9 @@ public final class Glue extends JVMCIServiceLocator {
         }
 
         public byte[] bytes(int what, long a) {
+            for (;;) try { return bytesOnce(what, a); } catch (OutOfMemoryError e) { waitForRoom(); }
+        }
+        private byte[] bytesOnce(int what, long a) {
             switch (what) {
                 case CODE: return method(a).getCode();
                 case SIGNATURE: return method(a).getSignature().toMethodDescriptor().getBytes(StandardCharsets.UTF_8);
@@ -429,6 +446,9 @@ public final class Glue extends JVMCIServiceLocator {
 
         /** A value of the VM's by its name; Long.MIN_VALUE if it has none of that name. */
         public long named(int what, byte[] name) {
+            for (;;) try { return namedOnce(what, name); } catch (OutOfMemoryError e) { waitForRoom(); }
+        }
+        private long namedOnce(int what, byte[] name) {
             String n = new String(name, StandardCharsets.UTF_8);
             Object v = null;
             switch (what) {
@@ -561,6 +581,9 @@ public final class Glue extends JVMCIServiceLocator {
          * and holds no reference. Where it is.
          */
         public long stub(long[] made) {
+            for (;;) try { return stubOnce(made); } catch (OutOfMemoryError e) { waitForRoom(); }
+        }
+        private long stubOnce(long[] made) {
             w = made;
             at = 0;
             int size = (int) next(), pc = (int) next();

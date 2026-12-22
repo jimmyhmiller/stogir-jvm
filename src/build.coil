@@ -93,6 +93,9 @@
 ;;; frame object for what was in its header.
 (defstruct Lock [(owner u32) (place u32)])
 
+;;; A value that is 0 or 1, and how often it was which.
+(defstruct Odds [(value u32) (no i64) (yes i64)])
+
 ;;; What is one for the whole compile, however many methods are inlined.
 ;;; A value that is always the reference HotSpot knows by `handle`.
 (defstruct Fixed [(value u32) (handle i64)])
@@ -101,6 +104,7 @@
   [(objects (ArrayList i64))       ; the references in the words of the data section, by their handles
    (fixed (ArrayList Fixed))       ; the values that are references known now
    (made (ArrayList Fixed))        ; and those that are objects of just the class of that handle
+   (odds (ArrayList Odds))
    (polls (ArrayList Poll))
    (frames (ArrayList Frame))
    (slots (ArrayList Slot))
@@ -112,12 +116,13 @@
 
 (defn whole [(inlining bool)] (-> Whole)
   (let [heap (malloc-allocator)]
-    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :made (ArrayList::new [Fixed] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
+    (Whole :objects (ArrayList::new [i64] heap) :fixed (ArrayList::new [Fixed] heap) :made (ArrayList::new [Fixed] heap) :odds (ArrayList::new [Odds] heap) :polls (ArrayList::new [Poll] heap) :frames (ArrayList::new [Frame] heap)
            :slots (ArrayList::new [Slot] heap) :rescue (cir/none) :catches false :inlining inlining :size 0 :reason "")))
 (defn free-whole! [(w (ptr Whole))] (-> void)
   (free! (field w objects))
   (free! (field w fixed))
   (free! (field w made))
+  (free! (field w odds))
   (free! (field w polls))
   (free! (field w frames))
   (free! (field w slots)))
@@ -378,6 +383,17 @@
         (ask/ask (.asker b) ask/TYPE-OF h 0)
         (do (for [x (.made (.whole b))] (when (= (.value x) r) (set! found (.handle x))))
             found))))
+
+;;; How often `v`, which is 0 or 1, was which; both 0 if nobody counted.
+(defn odds-of [(b (ptr Build)) (v u32)] (-> Odds)
+  (let [r (cir/resolve (.f b) v) (mut found) (Odds :value r :no 0 :yes 0)]
+    (for [x (.odds (.whole b))] (when (= (.value x) r) (set! found x)))
+    found))
+
+;;; The number that `v` always is, or `other` if that is not known.
+(defn number-of [(b (ptr Build)) (v u32) (other i64)] (-> i64)
+  (let [x (p/load (cir/val (.f b) (cir/resolve (.f b) v)))]
+    (if (= (cast i64 (.op x)) cop/OP-CONST) (.imm x) other)))
 
 ;;; ---- memory -------------------------------------------------------------------------------
 
