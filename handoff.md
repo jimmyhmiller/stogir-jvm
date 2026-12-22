@@ -31,10 +31,81 @@ movie-lens down once). Run the tests and the kernels with it after any large cha
 
 Fields, arrays, calls, inlining from profiles, allocation, objects that need not be made,
 locks (inflated ones in place, too), exceptions, OSR, deoptimization, G1/Serial/Parallel,
-method handles and lambdas, and the intrinsics in `src/intrinsics.coil`. All of Renaissance
-that was tried runs, with and without `-Xcomp` stress on AWFY and Rhino.
+method handles and lambdas, and the intrinsics in `src/intrinsics.coil`. The 25 Renaissance
+programs tried all run. AWFY passes under `-Xcomp`, a small heap, heap verification and constant
+safepoints; Rhino under the last three and the serial collector.
 
-@@TIMES@@
+## Times
+
+Times over the other compiler's, warm: under 1 is faster than it. 22 December 2026.
+
+**AWFY, Mac** (medians of 3 runs)
+
+| | /C2 | /C1 |
+|---|---|---|
+| Bounce | 1.06 | 0.35 |
+| CD | 0.96 | 0.52 |
+| DeltaBlue | 0.78 | 0.26 |
+| Havlak | 1.16 | 0.16 |
+| Json | 0.79 | 0.44 |
+| List | 1.02 | 0.75 |
+| Mandelbrot | 1.02 | 0.95 |
+| NBody | 0.78 | 0.81 |
+| Permute | 1.03 | 0.85 |
+| Queens | 1.04 | 0.44 |
+| Richards | 0.99 | 0.77 |
+| Sieve | 1.00 | 0.94 |
+| Storage | 0.72 | 0.39 |
+| Towers | 1.16 | 0.66 |
+
+**Rhino 1.9.3 running Octane, Linux x86-64** (ms, medians of 3 runs)
+
+| | C2 | Stogir | /C2 |
+|---|---|---|---|
+| richards | 13.8 | 16.0 | 1.16 |
+| deltablue | 12.8 | 14.8 | 1.16 |
+| crypto | 30.4 | 33.1 | 1.09 |
+| raytrace | 23.8 | 26.4 | 1.11 |
+| earley-boyer | 45.0 | 47.7 | 1.06 |
+| regexp | 167.6 | 179.1 | 1.07 |
+| splay | 34.7 | 30.3 | 0.87 |
+| navier-stokes | 25.6 | 27.0 | 1.05 |
+
+**Renaissance, Linux x86-64** (ms, one run each, median of the last third of 20 rounds, two
+programs at a time, both compilers on the same half of the chip: cores 0-7 and 8-15 have a
+cache each, and a run on cores of both took up to 30% longer)
+
+| | C2 | Stogir | /C2 |
+|---|---|---|---|
+| scrabble | 75 | 79 | 1.05 |
+| page-rank | 2478 | 2816 | 1.14 |
+| future-genetic | 699 | 693 | 0.99 |
+| akka-uct | 5156 | 5897 | 1.14 |
+| movie-lens | 4967 | 6096 | 1.23 |
+| scala-doku | 1865 | 1610 | 0.86 |
+| chi-square | 348 | 304 | 0.87 |
+| fj-kmeans | 1026 | 1473 | 1.44 |
+| rx-scrabble | 62 | 62 | 1.01 |
+| db-shootout | 3121 | 3570 | 1.14 |
+| neo4j-analytics | 801 | 1026 | 1.28 |
+| finagle-http | 1125 | 1307 | 1.16 |
+| reactors | 5155 | 5470 | 1.06 |
+| dec-tree | 469 | 577 | 1.23 |
+| scala-stm-bench7 | 599 | 655 | 1.09 |
+| naive-bayes | 516 | 563 | 1.09 |
+| als | 1699 | 1799 | 1.06 |
+| par-mnemonics | 1150 | 1235 | 1.07 |
+| scala-kmeans | 91 | 145 | 1.59 |
+| philosophers | 1189 | 1656 | 1.39 |
+| log-regression | 625 | 896 | 1.43 |
+| gauss-mix | 4087 | 6485 | 1.59 |
+| mnemonics | 1455 | 1493 | 1.03 |
+| dotty | 598 | 1059 | 1.77 |
+| finagle-chirper | 1441 | 1712 | 1.19 |
+
+**Everyday Java, Mac** (`bench/Common.java`, one run each): 31 of 67 faster than C2. Farthest behind:
+string-chars 3.11, utf8 1.81, string-search 1.81, matrix 1.78, bytebuffer 1.70, sort-ints 1.62, string-replace 1.59, string-wide 1.49, reflection 1.46, hashmap-get 1.44, fib 1.32, string-compare 1.26.
+`string-chars` depends on what ran before it: 17 ms alone, 33 ms after other kernels.
 
 Give both compilers `-XX:ReservedCodeCacheSize=240m`, as an ordinary JVM has: with
 `-XX:-TieredCompilation` HotSpot makes it 48 MB, and throws code away once that is full.
@@ -57,8 +128,7 @@ Give both compilers `-XX:ReservedCodeCacheSize=240m`, as an ordinary JVM has: wi
 
 ## Next
 
-1. **Code size.** Ours is 2.5 to 3 times C2's, which hurts large programs (dotty is the
-   worst): calls of the runtime by a 10-byte address, slow ways of allocation, cold exits.
+1. **Code size.** Ours is 2.5 to 3 times C2's, which probably hurts large programs: calls of the runtime by a 10-byte address, slow ways of allocation, cold exits.
 2. **Values wanted only on cold ways** are stored to the frame in every round of a hot loop
    (`backend/alloc.pass`: `find-late`, `delay-stores`). That also keeps an `if` from
    becoming a choice.
