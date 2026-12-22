@@ -103,8 +103,9 @@
 
 ;;; What the compile knows of the VM, to put in the code.
 ;;; A method that is done in place of a call of it (intrinsics.coil), by the VM's number for
-;;; it: how, with an operation and a number that mean what is said there of each way.
-(defstruct Known [(id i64) (how i64) (op i64) (imm i64)])
+;;; it: how, with an operation and a number that mean what is said there of each way, and of
+;;; a routine of the VM's what it is given.
+(defstruct Known [(id i64) (how i64) (op i64) (imm i64) (given String)])
 
 (defstruct Vm
   [(polling-page i64) (pending i64)  ; where in the thread the polling page and a pending trap request are
@@ -140,7 +141,7 @@
    (hash-shift i64) (hash-mask i64)  ; where an object's first word has its hash
    ; Where a class as an object says what it is to the VM, and arrays of it are; and where
    ; that says how big one is, whether it is ready (as `ready`), and what it is as an object.
-   (class-klass i64) (class-array-klass i64) (layout i64) (state i64) (ready i64) (mirror i64)
+   (class-klass i64) (class-array-klass i64) (modifiers i64) (super i64) (layout i64) (state i64) (ready i64) (mirror i64)
    (no-klass i64)                    ; an inline cache's class before it has one
    (compiled-entry i64)              ; where a method says where its code is
    (needed (ArrayList u64))          ; the `new`s whose objects have to be made, as site-of has them

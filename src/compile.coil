@@ -1010,4 +1010,17 @@
   (while (and (> (len (.work b)) 0) (not (declined? b)))
     (block! b (next! b))
     (when (>= (.peeling b) 0) (rounds-after! b)))
-  (when (not (declined? b)) (give-loops! b)))
+  (when (not (declined? b))
+    (give-loops! b)
+    (seal-heads! b)))
+
+;;; The heads of the method's loops, now that every way round them is there: what is the same
+;;; every round is known again after them, in what called this too.
+(defn seal-heads! [(b (ptr Build))] (-> void)
+  (for [r (.rounds b)]
+    (when (!= (.outer r) (cir/none))
+      (seal-now! b (.inner r))
+      (seal-now! b (.outer r))))
+  (for [x (.blocks b)] (when (!= x (cir/none)) (seal-now! b x))))
+(defn seal-now! [(b (ptr Build)) (block u32)] (-> void)
+  (when (not (.sealed (cir/blk (.f b) block))) (cir/seal! (.f b) block)))

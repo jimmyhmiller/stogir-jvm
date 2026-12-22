@@ -65,6 +65,7 @@
 (const LENGTH 47)
 (const VTABLE 48)
 (const THREW 49)
+(const STAYS 50)
 (const TYPE-NAME 4)
 (const CODE 1)
 (const SIGNATURE 2)

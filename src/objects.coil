@@ -10,7 +10,7 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.telling" :use [say-made])
-(import "jvm.build" :use [enter! Build leaf-call! code-of tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of class-of is-one-of! bound-of unmade-of now site-of part-kind Unmade Part within? bounded! HELD IS IN-ARRAY elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call! op2! type-of])
+(import "jvm.build" :use [enter! Build leaf-call! code-of tracked! give! take! peek int! long! float-bits! double-bits! op1! icmp! as-int! word! thread! object! object-of number-of class-of is-one-of! bound-of unmade-of now site-of part-kind Unmade Part within? bounded! HELD IS IN-ARRAY elements field-group KLASSES LENGTHS READS WRITES KEPT THERE certified! not-null! check! trap! vm-call! op2! type-of])
 
 ;;; ---- references ----------------------------------------------------------------------
 
@@ -196,15 +196,22 @@
     (check! b at (icmp! b cir/P-ULT wide (op1! b cop/OP-SEXT cop/T-I64 (length! b array) 32)) (.range-trap (.vm b)))
     (cir/op2! (.f b) cop/OP-PTRADD cop/T-I64 array wide (get (.scales (.vm b)) e) (get (.bases (.vm b)) e))))
 
+;;; The object that element `index` of `array` always is, by its handle, or -1.
+(defn stays [(b (ptr Build)) (array u32) (index u32)] (-> i64)
+  (let [a (object-of b array) i (number-of b index -1)]
+    (if (or (< a 0) (< i 0)) -1 (ask/ask (.asker b) ask/STAYS a i))))
+
 (defn array-load! [(b (ptr Build)) (at i64) (op i64)] (-> void)
   (let [e (element op bc/IALOAD)
         index (peek b 0 bc/INT)
         array (peek b 1 bc/OBJECT)
         f (.f b)
-        p (element-at! b at array index e)]
+        stays (if (= e bc/OBJECT) (stays b array index) -1)
+        p (if (>= stays 0) array (element-at! b at array index e))]
     (take! b bc/INT)
     (take! b bc/OBJECT)
-    (cond (= e bc/INT) (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p 4 true e) 0))
+    (cond (>= stays 0) (give! b bc/OBJECT (object! b stays))
+          (= e bc/INT) (give! b bc/INT (op1! b cop/OP-TRUNC cop/T-I32 (element-load! b cop/T-I64 p 4 true e) 0))
           (= e bc/LONG) (give! b bc/LONG (element-load! b cop/T-I64 p 8 false e))
           (= e bc/FLOAT) (give! b bc/FLOAT (element-load! b cop/T-F32 p 4 false e))
           (= e bc/DOUBLE) (give! b bc/DOUBLE (element-load! b cop/T-F64 p 8 false e))

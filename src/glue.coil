@@ -191,6 +191,7 @@
               :hash-shift (ask/needed a ask/CONSTANT "markWord::hash_shift") :hash-mask (ask/needed a ask/CONSTANT "markWord::hash_mask")
               :class-klass (ask/needed a ask/FIELD "java_lang_Class::_klass_offset")
               :class-array-klass (ask/needed a ask/FIELD "java_lang_Class::_array_klass_offset")
+              :modifiers (ask/needed a ask/FIELD "Klass::_modifier_flags") :super (ask/needed a ask/FIELD "Klass::_super")
               :layout (ask/needed a ask/FIELD "Klass::_layout_helper") :mirror (ask/needed a ask/FIELD "Klass::_java_mirror")
               :state (ask/needed a ask/FIELD "InstanceKlass::_init_state") :ready (ask/needed a ask/CONSTANT "InstanceKlass::fully_initialized")
               :no-klass (ask/needed a ask/FIELD "CompilerToVM::Data::Universe_non_oop_bits")

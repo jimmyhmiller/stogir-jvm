@@ -12,7 +12,7 @@
 (import "jvm.link" :as link)
 (import "jvm.calls" :as calls)
 (import "jvm.objects" :as objects)
-(import "jvm.build" :use [Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
+(import "jvm.build" :use [elements WRITES Joining meet! enter! object-of Build Known STATIC SPECIAL VIRTUAL type-of tracked! int! long! op1! icmp! as-int! word! thread! certified! leaf-value! ANYTHING KLASSES READS KEPT])
 
 ;;; ---- the table -----------------------------------------------------------------------
 
@@ -42,6 +42,19 @@
 (const LENGTH-OF 24) ; how long what may be an array is
 (const IS-ARRAY 25)  ; whether a class is one of arrays
 (const IS-WORD 26)   ; whether it is int or the like, which no object is of
+(const ROUTINE 27)   ; a routine of the VM's at `imm`, given what `given` says (routine!)
+(const PRODUCT 28)   ; that for the words of two big numbers, into an array that may have to be made
+(const ASSIGNABLE 29) ; whether what is of one class is of another
+(const MODIFIERS 30) ; a class's, or if `imm` is not 0 whether it has that one
+(const SUPER 31)     ; what a class extends
+(const SAME-BYTES 32) ; whether two arrays of bytes are as long and have the same
+(const POSITIVE 33)  ; how many bytes there are before one that is negative
+(const GET-CHAR 34)  ; char i of an array of bytes; what calls it has seen that it is there
+(const PUT-CHAR 35)
+(const COMPRESS 36)  ; chars, from an array of elements `op`, to as many bytes, if all of them fit
+(const INFLATE 37)   ; bytes to chars, in an array of elements `op`
+(const COMPARE 38)   ; two arrays of bytes by the first of their elements that differ, or their lengths
+(const FIND 39)      ; where a char is in some of an array of bytes; elements of `op`, as COMPARE
 (const REFERS 21)    ; whether a Reference, whose referent is `imm` into it, refers to an object
 
 (defn table! [(a (ptr ask/Asker))] (-> (ArrayList Known))
@@ -123,8 +136,70 @@
     (known! (mut t) a "java/lang/Float" ".valueOf(F)Ljava/lang/Float;" BOXED 0 0)
     (known! (mut t) a "java/lang/Double" ".valueOf(D)Ljava/lang/Double;" BOXED 0 0)
     (known! (mut t) a "java/lang/reflect/Array" ".newArray(Ljava/lang/Class;I)Ljava/lang/Object;" MAKE-ARRAY 0 0)
+    (known! (mut t) a "java/lang/Class" ".isAssignableFrom(Ljava/lang/Class;)Z" ASSIGNABLE 0 0)
+    (known! (mut t) a "java/lang/Class" ".getModifiers()I" MODIFIERS 0 0)
+    (known! (mut t) a "java/lang/Class" ".isInterface()Z" MODIFIERS 0 INTERFACE-MODIFIER)
+    (known! (mut t) a "java/lang/Class" ".getSuperclass()Ljava/lang/Class;" SUPER 0 0)
+    (known! (mut t) a "java/lang/StringLatin1" ".equals([B[B)Z" SAME-BYTES 0 0)
+    (known! (mut t) a "java/lang/StringUTF16" ".equals([B[B)Z" SAME-BYTES 0 0)
+    (known! (mut t) a "java/lang/StringCoding" ".countPositives([BII)I" POSITIVE 0 0)
+    (let [narrow "java/lang/StringLatin1" wide "java/lang/StringUTF16"]
+      (known! (mut t) a wide ".getChar([BI)C" GET-CHAR 0 0)
+      (known! (mut t) a wide ".putChar([BII)V" PUT-CHAR 0 0)
+      (known! (mut t) a wide ".compress([CI[BII)I" COMPRESS CHARS 0)
+      (known! (mut t) a wide ".compress([BI[BII)I" COMPRESS BYTES 0)
+      (known! (mut t) a narrow ".inflate([BI[CII)V" INFLATE CHARS 0)
+      (known! (mut t) a narrow ".inflate([BI[BII)V" INFLATE BYTES 0)
+      (known! (mut t) a narrow ".compareTo([B[B)I" COMPARE 1 0)
+      (known! (mut t) a wide ".compareTo([B[B)I" COMPARE 2 0)
+      (known! (mut t) a narrow ".indexOfChar([BIII)I" FIND 1 0)
+      (known! (mut t) a wide ".indexOfCharUnsafe([BIII)I" FIND 2 0))
     (memory! (mut t) a)
+    (routines! (mut t) a)
     t))
+
+;;; What the VM has written for each machine by hand. Each is a method, which has seen to it that
+;;; what it is given is in order, the routine, and what that is given for it, one after another
+;;; (0 is the method's first argument, or its receiver):
+;;;    2       argument 2
+;;;    1@b     where the array of bytes that argument 1 is begins (b, i, l: bytes, ints, longs)
+;;;    1@b2    where its element is whose number argument 2 is
+;;;    .@i     where the array begins that the receiver has in its field `field`
+;;;    -32     argument 3 less argument 2
+;;;    ~02     how long the array argument 0 is, less argument 2
+;;;    =2      last: the method gives back argument 2
+(defn routines! [(t (mut (ArrayList Known))) (a (ptr ask/Asker))] (-> void)
+  (let [big "java/math/BigInteger"
+        security "sun/security/provider/"
+        crypto "com/sun/crypto/provider/"
+        zip "java/util/zip/"]
+    (routine! (mut t) a big ".implSquareToLen([II[II)[I" "squareToLen" "0@i 1 2@i 3 =2" "")
+    (routine! (mut t) a big ".implMulAdd([I[IIII)I" "mulAdd" "0@i 1@i ~02 3 4" "")
+    (routine! (mut t) a big ".implMontgomeryMultiply([I[I[IIJ[I)[I" "montgomeryMultiply" "0@i 1@i 2@i 3 4 5@i =5" "")
+    (routine! (mut t) a big ".implMontgomerySquare([I[IIJ[I)[I" "montgomerySquare" "0@i 1@i 2 3 4@i =4" "")
+    (routine! (mut t) a security "MD5.implCompress0([BI)V" "md5_implCompress" "1@b2 .@i" "sun.security.provider.MD5.state")
+    (routine! (mut t) a security "SHA.implCompress0([BI)V" "sha1_implCompress" "1@b2 .@i" "sun.security.provider.SHA.state")
+    (routine! (mut t) a security "SHA2.implCompress0([BI)V" "sha256_implCompress" "1@b2 .@i" "sun.security.provider.SHA2.state")
+    (routine! (mut t) a security "SHA5.implCompress0([BI)V" "sha512_implCompress" "1@b2 .@l" "sun.security.provider.SHA5.state")
+    (routine! (mut t) a crypto "AESCrypt.implEncryptBlock([BI[BI)V" "aescrypt_encryptBlock" "1@b2 3@b4 .@i" "com.sun.crypto.provider.AESCrypt.K")
+    (routine! (mut t) a crypto "AESCrypt.implDecryptBlock([BI[BI)V" "aescrypt_decryptBlock" "1@b2 3@b4 .@i" "com.sun.crypto.provider.AESCrypt.K")
+    (routine! (mut t) a crypto "GHASH.processBlocks([BII[J[J)V" "ghash_processBlocks" "3@l 4@l 0@b1 2" "")
+    (routine! (mut t) a "java/util/Base64$Encoder" ".encodeBlock([BII[BIZ)V" "base64_encodeBlock" "1@b 2 3 4@b 5 6" "")
+    (routine! (mut t) a "java/util/Base64$Decoder" ".decodeBlock([BII[BIZZ)I" "base64_decodeBlock" "1@b 2 3 4@b 5 6 7" "")
+    (routine! (mut t) a zip "CRC32.updateBytes0(I[BII)I" "updateBytesCRC32" "0 1@b2 3" "")
+    (routine! (mut t) a zip "CRC32C.updateBytes(I[BII)I" "updateBytesCRC32C" "0 1@b2 -32" "")
+    (routine! (mut t) a zip "Adler32.updateBytes(I[BII)I" "updateBytesAdler32" "0 1@b2 3" "")
+    (let [at (routine-at a "multiplyToLen")]
+      (when (!= at 0) (known! (mut t) a big ".implMultiplyToLen([II[II[I)[I" PRODUCT 0 at)))))
+;;; That one: not on a machine, or by a VM told not to, that has none.
+(defn routine! [(t (mut (ArrayList Known))) (a (ptr ask/Asker)) (class String) (method String) (name String) (given String) (field String)] (-> void)
+  (let [id (ask/named a ask/INTRINSIC (format (malloc-allocator) "{}{}" class method))
+        at (routine-at a name)
+        offset (if (= (len field) 0) 0 (ask/named a ask/OFFSET field))]
+    (when (and (!= id ask/NONE) (and (!= at 0) (!= offset ask/NONE)))
+      (push! (mut t) (Known :id id :how ROUTINE :op offset :imm at :given given)))))
+(defn routine-at [(a (ptr ask/Asker)) (name String)] (-> i64)
+  (let [at (ask/named a ask/FIELD (format (malloc-allocator) "StubRoutines::_{}" name))] (if (= at ask/NONE) 0 at)))
 
 ;;; Unsafe's: each way of reading and writing, of each kind.
 (defn memory! [(t (mut (ArrayList Known))) (a (ptr ask/Asker))] (-> void)
@@ -149,7 +224,7 @@
 ;;; Those this VM has no number for are called like any other method.
 (defn known! [(t (mut (ArrayList Known))) (a (ptr ask/Asker)) (class String) (method String) (how i64) (op i64) (imm i64)] (-> void)
   (let [id (ask/named a ask/INTRINSIC (format (malloc-allocator) "{}{}" class method))]
-    (when (!= id ask/NONE) (push! (mut t) (Known :id id :how how :op op :imm imm)))))
+    (when (!= id ask/NONE) (push! (mut t) (Known :id id :how how :op op :imm imm :given "")))))
 (defn leaf! [(t (mut (ArrayList Known))) (a (ptr ask/Asker)) (class String) (method String) (what i64) (entry String)] (-> void)
   (known! (mut t) a class method LEAF 0 (ask/needed a what entry)))
 
@@ -178,6 +253,16 @@
                 (= how CLONE) (clone! b s h (mut m) result)
                 (= how LENGTH-OF) (length-of! b s h (mut m) result)
                 (= how IS-ARRAY) (is-array! b s (mut m) result)
+                (= how ASSIGNABLE) (assignable! b s h (mut m) result)
+                (= how MODIFIERS) (modifiers! b s h (.imm k) (mut m) result)
+                (= how SUPER) (super! b s h (mut m) result)
+                (= how PRODUCT) (product! b s h (p/cast u64 (.imm k)) (mut m) result)
+                (= how COMPRESS) (compress! b s h (.op k) (mut m) result)
+                (= how INFLATE) (inflate! b s h (.op k) (mut m) result)
+                (= how COMPARE) (compare! b s (.op k) (mut m) result)
+                (= how FIND) (find! b s h (.op k) (mut m) result)
+                (= how SAME-BYTES) (same-bytes! b s (mut m) result)
+                (= how POSITIVE) (positive! b s (mut m) result)
                 (= how INSTANCE) (instance! b s h (mut m) result)
                 (= how BOXED) (let [was (calls/args-back! b s)
                                     v (objects/box! b (.at s) h (arg s 0))]
@@ -218,6 +303,10 @@
                     (= from bc/INT) (op1! b cop/OP-BITCAST cop/T-F32 (op1! b cop/OP-ZEXT cop/T-I64 x 32) 0)
                     :else (op1! b cop/OP-BITCAST cop/T-F64 x 0)))
           (= how LEAF) (leaf-value! b (p/cast u64 (.imm k)) (type-of r) (slice (.values s)))
+          (= how ROUTINE) (routine-call! b s k)
+          (= how GET-CHAR) (as-int! b (certified! b (read! b (char-at! b s) 2) (elements BYTES) 2 READS))
+          (= how PUT-CHAR) (do (certified! b (cir/store-mem! (.f b) (char-at! b s) (word! b bc/INT (arg s 2)) 0 2) (elements BYTES) 2 WRITES)
+                               (cir/none))
           (= how GET)
             (let [v (objects/field-load! b (anywhere k) (place! b s))]
               ; Outside the heap a boolean may be any byte.
@@ -230,6 +319,296 @@
           (= how THREAD) (tracked! b (cir/load-mem! f cop/T-I64 (cir/load-mem! f cop/T-I64 (thread! b) (.imm k) 8 false) 0 8 false))
           (= how NOTHING) (cir/none)
           :else (panic "no way {} to do a method in place" how))))
+
+;;; ---- the VM's routines -------------------------------------------------------------------
+
+(defn digit [(c u8)] (-> i64) (- (cast i64 c) 48))
+(defn kind-of [(c u8)] (-> i64) (cond (= c \b) 1 (= c \i) bc/INT (= c \l) bc/LONG :else (panic "a routine is given elements of kind {}" (cast i64 c))))
+;;; Where the elements of `array` begin, or the one with the number `index`, if that is one.
+(defn elements! [(b (ptr Build)) (array u32) (kind i64) (index u32)] (-> u32)
+  (let [vm (.vm b)
+        first (cir/addi! (.f b) array (get (.bases vm) kind))]
+    (if (= index (cir/none))
+        first
+        (cir/op2! (.f b) cop/OP-PTRADD cop/T-I64 first (op1! b cop/OP-SEXT cop/T-I64 index 32) (get (.scales vm) kind) 0))))
+
+(defn routine-call! [(b (ptr Build)) (s (ptr calls/Site)) (k Known)] (-> u32)
+  (let [f (.f b)
+        g (cast (slice u8) (.given k))
+        n (len g)
+        (mut values) (ArrayList::new [u32] (malloc-allocator))
+        (mut back) -1
+        (mut i) 0]
+    (while (< i n)
+      (let [(mut end) i]
+        (while (and (< end n) (!= (get g end) \space)) (set! end (+ end 1)))
+        (let [c (get g i) more (> (- end i) 1)]
+          (cond (= c \=) (set! back (digit (get g (+ i 1))))
+                (= c \-) (push! (mut values) (word! b bc/INT (cir/op2! f cop/OP-SUB cop/T-I32 (arg s (digit (get g (+ i 1)))) (arg s (digit (get g (+ i 2)))) 0 0)))
+                (= c \~) (push! (mut values) (word! b bc/INT (cir/op2! f cop/OP-SUB cop/T-I32 (objects/length! b (arg s (digit (get g (+ i 1))))) (arg s (digit (get g (+ i 2)))) 0 0)))
+                (not more) (push! (mut values) (word! b (cast i64 (get (.kinds s) (digit c))) (arg s (digit c))))
+                :else (let [array (if (= c \.) (objects/reference! b (arg s 0) (.op k) ANYTHING false) (arg s (digit c)))
+                            index (if (> (- end i) 3) (arg s (digit (get g (+ i 3)))) (cir/none))]
+                        (push! (mut values) (elements! b array (kind-of (get g (+ i 2))) index)))))
+        (set! i (+ end 1))))
+    (let [r (.result s)
+          v (leaf-value! b (p/cast u64 (.imm k)) (if (or (= r bc/VOID) (>= back 0)) cop/T-VOID cop/T-I64) (slice values))]
+      (free! (mut values))
+      (cond (>= back 0) (arg s back) (= r bc/VOID) (cir/none) (= r bc/INT) (as-int! b v) :else v))))
+
+;;; x, how much of it, y, how much of it, and an array for all of the product, or null, or one
+;;; that is too short.
+(defn product! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (routine u64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        slow (cold! b)
+        x (arg s 0) z (arg s 4)
+        n (cir/op2! f cop/OP-ADD cop/T-I32 (arg s 1) (arg s 3) 0 0)
+        to (cir/new-var! f cop/T-I64)
+        there (cir/new-block! f)
+        fresh (cir/new-block! f)
+        ready (cir/new-block! f)]
+    (cir/condbr! f (icmp! b cir/P-EQ z (long! b 0)) fresh there)
+    (enter! f there)
+    (cir/def-var! f to z)
+    (cir/condbr! f (icmp! b cir/P-SLT (objects/length! b z) n) fresh ready)
+    (enter! f fresh)
+    (let [r (raw-array! b (objects/klass! b x) (word! b bc/INT n) slow)]
+      (objects/publish! b)
+      (cir/def-var! f to (.array r))
+      (cir/br! f ready))
+    (enter! f ready)
+    (let [made (tracked! b (cir/use-var! f to))
+          none (cir/none)
+          values [(elements! b x bc/INT none) (word! b bc/INT (arg s 1)) (elements! b (arg s 2) bc/INT none) (word! b bc/INT (arg s 3))
+                  (elements! b made bc/INT none) (word! b bc/INT n)]]
+      (leaf-value! b routine cop/T-VOID values)
+      (meet! b (mut m) result made))
+    (call! b s h slow (mut m) result)))
+
+;;; ---- bytes, eight at a time ----------------------------------------------------------------
+
+;;; The eight bytes that end `n` bytes into the elements of `array`. If there are fewer, what is
+;;; before them is the end of its header: how long it is, and its class.
+(defn last-word! [(b (ptr Build)) (from u32) (n u32)] (-> u32)
+  (cir/load-mem! (.f b) cop/T-I64 (cir/op2! (.f b) cop/OP-ADD cop/T-I64 from n 0 0) -8 8 false))
+
+;;; A loop over `n` elements, `step` at a time while there are that many: what it does to those
+;;; from `i` on is written after `strides!`, on the block that is then begun, and ended by
+;;; `stride!`; then `rest` is for the caller to enter, with fewer than `step` (or, where not
+;;; `all`, as many) still to go from what `at` then is.
+(defstruct Strides [(at u32) (i u32) (step i64) (head u32) (rest u32)])
+(defn strides! [(b (ptr Build)) (at u32) (n u32) (step i64) (all bool)] (-> Strides)
+  (let [f (.f b)
+        head (cir/new-block! f)
+        round (cir/new-block! f)
+        rest (cir/new-block! f)]
+    (cir/br! f head)
+    (cir/set-block! f head)
+    (let [i (cir/use-var! f at)]
+      (cir/condbr! f (icmp! b (if all cir/P-SLE cir/P-SLT) (cir/addi! f i step) n) round rest)
+      (enter! f round)
+      (Strides :at at :i i :step step :head head :rest rest))))
+(defn stride! [(b (ptr Build)) (l Strides)] (-> void)
+  (let [f (.f b)]
+    (cir/def-var! f (.at l) (cir/addi! f (.i l) (.step l)))
+    (cir/br! f (.head l))
+    (cir/seal! f (.head l))))
+;;; Where element `i` is, of `1 << scale` bytes each, that begin at `from`.
+(defn nth! [(b (ptr Build)) (from u32) (i u32) (scale i64)] (-> u32)
+  (cir/op2! (.f b) cop/OP-PTRADD cop/T-I64 from i (<< 1 scale) 0))
+(defn read! [(b (ptr Build)) (p u32) (bytes i64)] (-> u32) (cir/load-mem! (.f b) cop/T-I64 p 0 bytes false))
+(defn both! [(b (ptr Build)) (op i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) op cop/T-I64 x y 0 0))
+(defn masked! [(b (ptr Build)) (x u32) (mask i64)] (-> u32) (both! b cop/OP-AND x (long! b mask)))
+(defn right! [(b (ptr Build)) (x u32) (by i64)] (-> u32) (both! b cop/OP-LSHR x (long! b by)))
+(defn left! [(b (ptr Build)) (x u32) (by i64)] (-> u32) (both! b cop/OP-SHL x (long! b by)))
+(defn wide! [(b (ptr Build)) (x u32)] (-> u32) (op1! b cop/OP-SEXT cop/T-I64 x 32))
+;;; Which bit of a word that is not 0 is the lowest that is set.
+(defn lowest! [(b (ptr Build)) (x u32)] (-> u32) (cir/op1! (.f b) cop/OP-CTZ cop/T-I64 x 64 0))
+
+;;; Two arrays of one class: as their lengths are the same, so are the ends of their headers.
+(defn same-bytes! [(b (ptr Build)) (s (ptr calls/Site)) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        differ (cir/new-block! f)
+        i (cir/new-var! f cop/T-I64)
+        size (objects/length! b (arg s 0))
+        n (wide! b size)
+        x (elements! b (arg s 0) BYTES (cir/none))
+        y (elements! b (arg s 1) BYTES (cir/none))]
+    (need! b (icmp! b cir/P-EQ size (objects/length! b (arg s 1))) differ)
+    (cir/def-var! f i (long! b 0))
+    (let [l (strides! b i n 8 false)]
+      (need! b (icmp! b cir/P-EQ (read! b (nth! b x (.i l) 0) 8) (read! b (nth! b y (.i l) 0) 8)) differ)
+      (stride! b l)
+      (enter! f (.rest l)))
+    (meet! b (mut m) result (as-int! b (icmp! b cir/P-EQ (last-word! b x n) (last-word! b y n))))
+    (enter! f differ)
+    (meet! b (mut m) result (int! b 0))))
+
+(const SIGNS -9187201950435737472)       ; the top bit of each of eight bytes
+;;; Of `count` bytes from `off` on in an array.
+(defn positive! [(b (ptr Build)) (s (ptr calls/Site)) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        found (cir/new-block! f)
+        none (cir/new-block! f)
+        i (cir/new-var! f cop/T-I64)
+        signs (cir/new-var! f cop/T-I64)
+        count (arg s 2)
+        n (wide! b count)
+        from (elements! b (arg s 0) BYTES (arg s 1))]
+    (cir/def-var! f i (long! b 0))
+    (for [step [8 1]]
+      (let [l (strides! b i n step true)
+            w (masked! b (read! b (nth! b from (.i l) 0) step) (if (= step 8) SIGNS 128))]
+        (cir/def-var! f signs w)
+        (need! b (icmp! b cir/P-EQ w (long! b 0)) found)
+        (stride! b l)
+        (enter! f (.rest l))))
+    (cir/br! f none)
+    (enter! f found)
+    (meet! b (mut m) result (as-int! b (both! b cop/OP-ADD (cir/use-var! f i) (right! b (lowest! b (cir/use-var! f signs)) 3))))
+    (enter! f none)
+    (meet! b (mut m) result count)))
+
+;;; ---- chars in arrays of bytes --------------------------------------------------------------
+
+(const BYTES 1)                          ; the kinds of element, as JavaKind has them
+(const CHARS 3)
+(defn char-at! [(b (ptr Build)) (s (ptr calls/Site))] (-> u32)
+  (nth! b (elements! b (arg s 0) BYTES (cir/none)) (wide! b (arg s 1)) 1))
+
+;;; To `slow` unless `array` has `n` elements of `1 << scale` of its own from `off` on; `n` is
+;;; not less than 0.
+(defn there! [(b (ptr Build)) (array u32) (off u32) (n u32) (scale i64) (slow u32)] (-> void)
+  (let [size (right! b (wide! b (objects/length! b array)) scale)]
+    (need! b (icmp! b cir/P-SLE n size) slow)
+    (need! b (icmp! b cir/P-ULE off (both! b cop/OP-SUB size n)) slow)))
+
+;;; Four chars in a word are bytes if nothing is set in the upper half of any.
+(const UPPER -71777214294589696)         ; 0xff00ff00ff00ff00
+(const PAIRS 281470681808895)            ; 0x0000ffff0000ffff
+(const LOWER 71777214294589695)          ; 0x00ff00ff00ff00ff
+
+(defn compress! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (kind i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        slow (cold! b)
+        cannot (cir/new-block! f)
+        n (wide! b (arg s 4))
+        src (wide! b (arg s 1))
+        dst (wide! b (arg s 3))
+        i (cir/new-var! f cop/T-I64)]
+    (need! b (icmp! b cir/P-SGE n (long! b 0)) slow)
+    (there! b (arg s 0) src n (if (= kind BYTES) 1 0) slow)
+    (there! b (arg s 2) dst n 0 slow)
+    (let [from (nth! b (elements! b (arg s 0) kind (cir/none)) src 1)
+          to (nth! b (elements! b (arg s 2) BYTES (cir/none)) dst 0)]
+      (cir/def-var! f i (long! b 0))
+      (for [step [4 1]]
+        (let [l (strides! b i n step true)
+              w (read! b (nth! b from (.i l) 1) (* step 2))]
+          (need! b (icmp! b cir/P-EQ (masked! b w (if (= step 4) UPPER 0xff00)) (long! b 0)) cannot)
+          (let [two (if (= step 4) (masked! b (both! b cop/OP-OR w (right! b w 8)) PAIRS) w)
+                all (if (= step 4) (both! b cop/OP-OR two (right! b two 16)) two)]
+            (cir/store-mem! f (nth! b to (.i l) 0) all 0 step))
+          (stride! b l)
+          (enter! f (.rest l))))
+      (meet! b (mut m) result (arg s 4)))
+    (enter! f cannot)
+    (meet! b (mut m) result (int! b 0))
+    (call! b s h slow (mut m) result)))
+
+(defn inflate! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (kind i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        slow (cold! b)
+        n (wide! b (arg s 4))
+        src (wide! b (arg s 1))
+        dst (wide! b (arg s 3))
+        i (cir/new-var! f cop/T-I64)]
+    (need! b (icmp! b cir/P-SGE n (long! b 0)) slow)
+    (there! b (arg s 0) src n 0 slow)
+    (there! b (arg s 2) dst n (if (= kind BYTES) 1 0) slow)
+    (let [from (nth! b (elements! b (arg s 0) BYTES (cir/none)) src 0)
+          to (nth! b (elements! b (arg s 2) kind (cir/none)) dst 1)]
+      (cir/def-var! f i (long! b 0))
+      (for [step [4 1]]
+        (let [l (strides! b i n step true)
+              w (read! b (nth! b from (.i l) 0) step)
+              two (if (= step 4) (masked! b (both! b cop/OP-OR w (left! b w 16)) PAIRS) w)
+              all (if (= step 4) (masked! b (both! b cop/OP-OR two (left! b two 8)) LOWER) two)]
+          (cir/store-mem! f (nth! b to (.i l) 1) all 0 (* step 2))
+          (stride! b l)
+          (enter! f (.rest l))))
+      (meet! b (mut m) result (cir/none)))
+    (call! b s h slow (mut m) result)))
+
+;;; `size` is how many bytes an element has.
+(defn compare! [(b (ptr Build)) (s (ptr calls/Site)) (size i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        differ (cir/new-block! f)
+        scale (- size 1)
+        i (cir/new-var! f cop/T-I64)
+        one (cir/new-var! f cop/T-I64)
+        other (cir/new-var! f cop/T-I64)
+        n1 (right! b (wide! b (objects/length! b (arg s 0))) scale)
+        n2 (right! b (wide! b (objects/length! b (arg s 1))) scale)
+        n (cir/op3! f cop/OP-SELECT cop/T-I64 (icmp! b cir/P-SLT n1 n2) n1 n2 0 0)
+        x (elements! b (arg s 0) BYTES (cir/none))
+        y (elements! b (arg s 1) BYTES (cir/none))]
+    (cir/def-var! f i (long! b 0))
+    (for [step [(/ 8 size) 1]]
+      (let [l (strides! b i n step true)
+            v (read! b (nth! b x (.i l) scale) (* step size))
+            w (read! b (nth! b y (.i l) scale) (* step size))]
+        (cir/def-var! f one v)
+        (cir/def-var! f other w)
+        (need! b (icmp! b cir/P-EQ v w) differ)
+        (stride! b l)
+        (enter! f (.rest l))))
+    (meet! b (mut m) result (as-int! b (both! b cop/OP-SUB n1 n2)))
+    (enter! f differ)
+    (let [v (cir/use-var! f one)
+          w (cir/use-var! f other)
+          mask (if (= size 1) 255 0xffff)
+          at (masked! b (lowest! b (both! b cop/OP-XOR v w)) (if (= size 1) 56 48))]
+      (meet! b (mut m) result (as-int! b (both! b cop/OP-SUB (masked! b (both! b cop/OP-LSHR v at) mask) (masked! b (both! b cop/OP-LSHR w at) mask)))))))
+
+;;; An array, the char, from where and to where. In a word less the char in each place, the
+;;; lowest place that is 0 is the lowest whose top bit is set by taking 1 from each and was not.
+(defn find! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (size i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        slow (cold! b)
+        found (cir/new-block! f)
+        none (cir/new-block! f)
+        scale (- size 1)
+        ones (if (= size 1) 0x0101010101010101 0x0001000100010001)
+        tops (if (= size 1) SIGNS -9223231297218904064)
+        c (masked! b (wide! b (arg s 1)) (if (= size 1) 255 0xffff))
+        every (cir/op2! f cop/OP-MUL cop/T-I64 c (long! b ones) 0 0)
+        start (wide! b (arg s 2))
+        n (wide! b (arg s 3))
+        i (cir/new-var! f cop/T-I64)
+        hit (cir/new-var! f cop/T-I64)
+        x (elements! b (arg s 0) BYTES (cir/none))]
+    (need! b (icmp! b cir/P-SGE start (long! b 0)) slow)
+    (need! b (icmp! b cir/P-SLE n (right! b (wide! b (objects/length! b (arg s 0))) scale)) slow)
+    (cir/def-var! f i start)
+    (let [l (strides! b i n (/ 8 size) true)
+          w (both! b cop/OP-XOR (read! b (nth! b x (.i l) scale) 8) every)
+          z (masked! b (both! b cop/OP-AND (both! b cop/OP-SUB w (long! b ones)) (both! b cop/OP-XOR w (long! b -1))) tops)]
+      (cir/def-var! f hit (right! b (lowest! b z) (+ 3 scale)))
+      (need! b (icmp! b cir/P-EQ z (long! b 0)) found)
+      (stride! b l)
+      (enter! f (.rest l)))
+    (let [l (strides! b i n 1 true)]
+      (cir/def-var! f hit (long! b 0))
+      (need! b (icmp! b cir/P-NE (read! b (nth! b x (.i l) scale) size) c) found)
+      (stride! b l)
+      (enter! f (.rest l)))
+    (cir/br! f none)
+    (enter! f found)
+    (meet! b (mut m) result (as-int! b (both! b cop/OP-ADD (cir/use-var! f i) (cir/use-var! f hit))))
+    (enter! f none)
+    (meet! b (mut m) result (int! b -1))
+    (call! b s h slow (mut m) result)))
 
 ;;; ---- memory --------------------------------------------------------------------------
 
@@ -315,6 +694,41 @@
     (meet! b (mut m) result (as-int! b (icmp! b cir/P-SLT (layout! b klass) (long! b 0))))
     (enter! (.f b) none)
     (meet! b (mut m) result (int! b 0))))
+
+;;; Whether what is of the second class is of the first; of int and the like the method says.
+(defn assignable! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [slow (cold! b)
+        to (klass-of! b (arg s 0) (.class-klass (.vm b)))]
+    (some! b (arg s 1) slow)
+    (let [from (klass-of! b (arg s 1) (.class-klass (.vm b)))]
+      (some! b to slow)
+      (some! b from slow)
+      (meet! b (mut m) result (as-int! b (objects/extends! b from to (cir/none)))))
+    (call! b s h slow (mut m) result)))
+
+(const INTERFACE-MODIFIER 0x200)
+(defn modifiers-of! [(b (ptr Build)) (klass u32)] (-> u32)
+  (certified! b (cir/load-mem! (.f b) cop/T-I64 klass (.modifiers (.vm b)) 4 true) KLASSES 4 (| READS KEPT)))
+(defn modifiers! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (one i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [slow (cold! b)
+        klass (klass-of! b (arg s 0) (.class-klass (.vm b)))]
+    (some! b klass slow)
+    (let [all (modifiers-of! b klass)]
+      (meet! b (mut m) result (as-int! b (if (= one 0) all (icmp! b cir/P-NE (cir/op2! (.f b) cop/OP-AND cop/T-I64 all (long! b one) 0 0) (long! b 0))))))
+    (call! b s h slow (mut m) result)))
+
+;;; Of a class of objects that extends one; of others the method says.
+(defn super! [(b (ptr Build)) (s (ptr calls/Site)) (h i64) (m (mut Joining)) (result u32)] (-> void)
+  (let [f (.f b)
+        slow (cold! b)
+        klass (klass-of! b (arg s 0) (.class-klass (.vm b)))]
+    (some! b klass slow)
+    (need! b (icmp! b cir/P-SGE (layout! b klass) (long! b 0)) slow)
+    (need! b (icmp! b cir/P-EQ (cir/op2! f cop/OP-AND cop/T-I64 (modifiers-of! b klass) (long! b INTERFACE-MODIFIER) 0 0) (long! b 0)) slow)
+    (let [over (cir/load-mem! f cop/T-I64 klass (.super (.vm b)) 8 false)]
+      (some! b over slow)
+      (meet! b (mut m) result (objects/mirror! b over)))
+    (call! b s h slow (mut m) result)))
 
 ;;; The VM's copy does all of it but what throws. It says how many it did, the other way
 ;;; round, if not all: from there on the method itself does it, or throws.

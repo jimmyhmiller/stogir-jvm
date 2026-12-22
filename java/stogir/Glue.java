@@ -125,6 +125,8 @@ public final class Glue extends JVMCIServiceLocator {
         final HotSpotCompilationRequest request;
         final HotSpotVMConfigStore config;
         final List<Object> handles = new ArrayList<>();
+        /** Which of those are arrays whose elements stay once they are not null, and how many arrays deep. */
+        final java.util.Map<Long, Integer> stable = new java.util.HashMap<>();
         final java.util.HashMap<Object, Integer> numbers = new java.util.HashMap<>();
         String reason = "declined";
         boolean retry;
@@ -149,7 +151,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38, HELD_ELEMENT = 39, CODE_METHOD = 40, WITHIN = 41, DECLARED = 42, ELEMENT = 43, ONLY_OF = 44, BOX = 45, CACHE = 46, LENGTH = 47, VTABLE = 48, THREW = 49, STAYS = 50;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -410,7 +412,10 @@ public final class Glue extends JVMCIServiceLocator {
                     }
                     if (f.isStatic() || !(f.isStable() || (f.isFinal() && trusted((HotSpotResolvedObjectType) f.getDeclaringClass())))) return -1;
                     JavaConstant c = reflection().readFieldValue(f, o);
-                    return c == null || (!f.isFinal() && c.isDefaultForKind()) ? -1 : handle(c);
+                    if (c == null || (!f.isFinal() && c.isDefaultForKind())) return -1;
+                    long h = handle(c);
+                    if (f.isStable() && f.getType().isArray()) stable.put(h, f.getType().getName().lastIndexOf('[') + 1);
+                    return h;
                 }
                 // The class of which method a, a valueOf, gives an object.
                 case BOX: return handle(method(a).getDeclaringClass());
@@ -428,6 +433,19 @@ public final class Glue extends JVMCIServiceLocator {
                 // How long the array a is.
                 case LENGTH: return reflection().readArrayLength((JavaConstant) handles.get((int) a));
                 // The int that is element b of the array a now.
+                // Element b of the array a, if that stays as it is now that it is not null: the
+                // JDK says so of what some of its fields have (@Stable). Or -1.
+                case STAYS: {
+                    Integer deep = stable.get(a);
+                    if (deep == null) return -1;
+                    JavaConstant array = (JavaConstant) handles.get((int) a);
+                    if (b < 0 || b >= reflection().readArrayLength(array)) return -1;
+                    JavaConstant c = reflection().readArrayElement(array, (int) b);
+                    if (c == null || c.getJavaKind() != JavaKind.Object || c.isNull()) return -1;
+                    long h = handle(c);
+                    if (deep > 1) stable.put(h, deep - 1);
+                    return h;
+                }
                 case HELD_ELEMENT: return reflection().readArrayElement((JavaConstant) handles.get((int) a), (int) b).asInt();
                 // Of such a value (b 0) whether it is a number (1), null (2) or an object (3); (1) its bits.
                 case HELD_FACT: {
