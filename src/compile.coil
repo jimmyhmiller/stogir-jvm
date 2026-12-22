@@ -64,29 +64,11 @@
                 (= group 3) cop/OP-SDIV
                 (not float) cop/OP-SREM
                 :else -1)]
-    ; The one quotient that does not fit, of the least by -1, is the least, as Java has it,
-    ; and its remainder 0.
+    ; The one quotient that does not fit, of the least by -1, is the least, and its remainder
+    ; 0, in CIR as in Java.
     (if (< o 0)
         (let [values [x y]] (give! b kind (leaf-value! b (if (= kind bc/FLOAT) (.frem (.vm b)) (.drem (.vm b))) (type-of kind) values)))
-        (give! b kind (if (or (= o cop/OP-SDIV) (= o cop/OP-SREM)) (divide! b o kind x y) (op2! b o kind x y))))))
-
-;;; x / y or x % y, y not 0, with the least divided by -1 as Java says, whatever CIR says.
-(defn divide! [(b (ptr Build)) (o i64) (kind i64) (x u32) (y u32)] (-> u32)
-  (let [f (.f b)
-        minus (icmp! b cir/P-EQ y (if (= kind bc/INT) (int! b -1) (long! b -1)))
-        r (cir/new-var! f (type-of kind))
-        odd (cir/new-block! f)
-        plain (cir/new-block! f)
-        join (cir/new-block! f)]
-    (cir/condbr! f minus odd plain)
-    (enter! f odd)
-    (cir/def-var! f r (if (= o cop/OP-SDIV) (op1! b cop/OP-NEG (type-of kind) x 0) (if (= kind bc/INT) (int! b 0) (long! b 0))))
-    (cir/br! f join)
-    (enter! f plain)
-    (cir/def-var! f r (op2! b o kind x y))
-    (cir/br! f join)
-    (enter! f join)
-    (cir/use-var! f r)))
+        (give! b kind (op2! b o kind x y)))))
 
 (defn shift! [(b (ptr Build)) (op i64)] (-> void)
   ; ishl lshl ishr lshr iushr lushr: the count is an int, of which only so many bits count.
