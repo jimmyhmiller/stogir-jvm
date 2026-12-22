@@ -112,11 +112,13 @@
     yes))
 (defn tell! [(b (ptr Build)) (key u64)] (-> void)
   (when (not (told-of? b key)) (push! (field (.vm b) needed) key)))
-;;; Whether entry `e`, or one that has what it has on every way, was told of.
+;;; How many entries have what they have at the end of every way there: all, once `read!` is done.
+(defn known-entries [(m (ptr Meeting))] (-> i64) (/ (len (.values m)) (max 1 (len (.ends m)))))
+;;; Whether entry `e`, or one known by now that has what it has on every way, was told of.
 (defn told-of-like? [(m (ptr Meeting)) (e i64)] (-> bool)
   (let [(mut yes) false]
     (when (> (len (.needed (.vm (.b m)))) 0)
-      (for [o (range 0 (len (.entries m)))]
+      (for [o (range 0 (min (len (.entries m)) (known-entries m)))]
         (let [key (.key (get (.entries m) o))]
           (when (and (not yes) (and (or (told-of? (.b m) key) (told-of? (.b m) (other-every-round key))) (alike? m e o))) (set! yes true)))))
     yes))

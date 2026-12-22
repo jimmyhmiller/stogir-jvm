@@ -827,7 +827,8 @@
 (defn touch [(c (ptr bc/Bytecode)) (at i64)] (-> Touch)
   (let [op (bc/u1 c at)
         wide-op (if (= op bc/WIDE) (bc/u1 c (+ at 1)) op)
-        index (if (= op bc/WIDE) (bc/u2 c (+ at 2)) (bc/u1 c (+ at 1)))]
+        ; Those of one byte, the last of which nothing follows, have none.
+        index (cond (= op bc/WIDE) (bc/u2 c (+ at 2)) (< (+ at 1) (len (.bytes c))) (bc/u1 c (+ at 1)) :else 0)]
     (cond
       (and (>= wide-op bc/ILOAD) (<= wide-op bc/ALOAD))
         (Touch :slot index :count (bc/slots (local-kind wide-op bc/ILOAD)) :writes false :reads true)
