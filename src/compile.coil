@@ -357,7 +357,7 @@
         (mut values) (ArrayList::new [u64] heap)
         (mut blocks) (ArrayList::new [u32] heap)
         before (depth b)
-        key (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32)
+        (mut key) (op1! b cop/OP-SEXT cop/T-I64 (take! b bc/INT) 32)
         after (depth b)]
     (bc/switch-targets (code-of b) at (mut targets))
     (let [n (/ (- (len targets) 1) 2)
@@ -382,6 +382,12 @@
                 (set! default way)
                 (do (push! (mut values) (p/cast u64 (get targets (- (* 2 k) 1))))
                     (push! (mut blocks) way))))))
+      ; From the least on they are small numbers, as those of a table are.
+      (let [(mut least) 0]
+        (for [k (range 0 n)] (set! least (min least (get targets (+ 1 (* 2 k))))))
+        (when (< least 0)
+          (set! key (cir/op2! f cop/OP-SUB cop/T-I64 key (long! b least) 0 0))
+          (for [k (range 0 n)] (set! (mut values) k (p/cast u64 (- (get targets (+ 1 (* 2 k))) least))))))
       (cir/switch! f key default (p/cast (ptr (ArrayList u64)) (mut values)) (p/cast (ptr (ArrayList u32)) (mut blocks)))
       (when (!= left (cir/none))
         (enter! f left)
