@@ -7,6 +7,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 source ./env.sh
 mkdir -p build/tests
+[[ -n ${BUILT:-} ]] ||
 "$JAVA_HOME/bin/javac" -d build/tests tests/*.java || exit 1
 arguments() {
     case $1 in

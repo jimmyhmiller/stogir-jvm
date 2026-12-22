@@ -56,6 +56,7 @@
    (thrown-trap i64)                 ; an exception thrown, or something else the interpreter does
    (other-trap i64)                  ; the receiver is of a class not seen before: the same
    (unresolved-trap i64)             ; what an instruction names is not known: the code is made again
+   (never-trap i64)                  ; a branch goes where it never went before
    (loop-trap i64)                   ; at a loop, for what a round of it would have; 0 to test nothing there
    ; How objects are laid out.
    (length-offset i64) (bases (ArrayList i64)) (scales (ArrayList i64)) (oop-shift i64) (oop-base i64)
@@ -225,6 +226,8 @@
   (let [s (top b)]
     (when (!= (kind-at b s) kind) (panic "the stack has a value of kind {} where one of kind {} is used" (kind-at b s) kind))
     (cir/use-var! (.f b) (var-of b s kind))))
+
+(defn drop! [(b (ptr Build))] (-> void) (set! (.depth (field b kinds)) (- (depth b) 1)))
 
 (defn load [(b (ptr Build)) (i i64) (kind i64)] (-> u32)
   (when (!= (kind-at b i) kind) (panic "local {} has kind {} where one of kind {} is used" i (kind-at b i) kind))

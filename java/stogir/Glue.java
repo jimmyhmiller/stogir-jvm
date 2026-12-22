@@ -139,7 +139,7 @@ public final class Glue extends JVMCIServiceLocator {
             CONSTANT_KIND = 8, CONSTANT_BITS = 9, TRAP = 10, ARRAY_BASE = 11, ARRAY_SCALE = 12, LEFT = 13,
             CONSTANT_OBJECT = 14, FIELD_AT = 15, FIELD_FACT = 16, FIELD_VALUE = 17, CALLEE_AT = 18, CALLEE_FACT = 19,
             TYPE_AT = 20, TYPE_FACT = 21, TYPE_ARRAY = 22, PRIMITIVE_ARRAY = 23, HANDLER_FACT = 24, METHOD_FACT = 25, APPENDIX = 26, ONLY = 27, RECEIVER = 28, CONCRETE = 29, EXECUTIONS = 30, INLINED = 31,
-            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37;
+            HELD_FIELD = 32, HELD_FACT = 33, TARGET = 34, TYPE_OF = 35, NAMED_TYPE = 36, EXTENDS = 37, WENT = 38;
         final Assumptions assumptions = new Assumptions();
         final java.util.Set<ResolvedJavaMethod> inlined = new java.util.LinkedHashSet<>();
         final java.util.Set<HotSpotResolvedObjectType> named = new java.util.LinkedHashSet<>(); // whose Klass the code may have in it
@@ -285,6 +285,16 @@ public final class Glue extends JVMCIServiceLocator {
                 }
                 // How often instruction b of a was done, as far as the interpreter counted; -1 if it did not.
                 case EXECUTIONS: return method(a).getProfilingInfo().getExecutionCount((int) b);
+                // How often the branch at b >> 1 in a went to its target (b & 1 is 1) and on (0), as far as
+                // the interpreter counted; -1 if it did not.
+                case WENT: {
+                    jdk.vm.ci.meta.ProfilingInfo p = method(a).getProfilingInfo();
+                    double there = p.getBranchTakenProbability((int) (b >> 1));
+                    long all = p.getExecutionCount((int) (b >> 1));
+                    if (there < 0 || all <= 0) return -1;
+                    long went = Math.round(there * all);
+                    return (b & 1) == 1 ? went : all - went;
+                }
                 // Method a goes into the code (b 0); how many did (1).
                 case INLINED: {
                     if (b == 0) inlined.add(method(a));

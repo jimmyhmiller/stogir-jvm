@@ -53,6 +53,7 @@
 (const TYPE-OF 35)
 (const NAMED-TYPE 36)
 (const EXTENDS 37)
+(const WENT 38)
 (const CODE 1)
 (const SIGNATURE 2)
 (const NAME 3)

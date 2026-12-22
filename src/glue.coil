@@ -126,6 +126,7 @@
               :zero-trap (ask/ask a ask/TRAP 11 0) :cast-trap (ask/ask a ask/TRAP 3 0) :store-trap (ask/ask a ask/TRAP 4 0)
               :other-trap (ask/ask a ask/TRAP inlining/TYPE-CHECKED 2)
               :thrown-trap (ask/ask a ask/TRAP 8 0) :unresolved-trap (ask/ask a ask/TRAP 9 2)
+              :never-trap (ask/ask a ask/TRAP compile/UNREACHED 2)
               ; LoopLimitCheck; and once that came, no more.
               :loop-trap (if (> (ask/ask a ask/LEFT 0 13) 0) 0 (ask/ask a ask/TRAP 13 2))
               :length-offset (- (get bases 4) 4) :bases bases :scales scales
