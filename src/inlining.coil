@@ -6,7 +6,8 @@
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)
 (import "jvm.calls" :use [Site])
-(import "jvm.build" :use [Build inlined?])
+(import "jvm.build" :use [Build inlined? code-of])
+(import "native-backend.jit.loops" :as loops)
 
 ;;; A method a call may go to, if the receiver's class is `klass`, or whatever it is if
 ;;; that is 0.
@@ -55,14 +56,19 @@
         (Way :klass 0 :method -1)
         (Way :klass (ask/ask a ask/TYPE-FACT t 0) :method (ask/ask a ask/CONCRETE (.handle c) t)))))
 
-;;; Bytes of bytecode: what is always worth inlining, what is if it is called often, and how
-;;; much goes into one method (MaxInlineSize, FreqInlineSize, DesiredMethodLimit); how many
-;;; methods deep, and how often the same.
+;;; Bytes of bytecode: what is worth inlining unless it is seldom called, what is if it is
+;;; called often, and how much goes into one method (MaxInlineSize, FreqInlineSize,
+;;; DesiredMethodLimit); how many methods deep, and how often the same.
 (const SMALL 35)
 (const LARGE 325)
 (const LIMIT 8000)
 (const DEEPEST 15)
-(const OFTEN 100)
+;;; Often is once in so many times its caller is entered, and seldom less than once in so many
+;;; (InlineFrequencyRatio, MinInlineFrequencyRatio); or, where nobody counted how often that
+;;; is, often is more than so many times.
+(const OFTEN 4)
+(const SELDOM 118)
+(const OFTEN-UNCOUNTED 100)
 ;;; How many methods made of LambdaForms are gone through to what they were made for, and how
 ;;; often the same (MaxForceInlineLevel).
 (const FORMS 100)
@@ -78,11 +84,14 @@
           (= (ask/ask a ask/CALLEE-FACT method 6) 1) (and (< (forms b) FORMS) (<= (times b method) SAME-FORM))
           (or (> (deep b) DEEPEST) (> (times b method) 1)) false
           (= (ask/ask a ask/CALLEE-FACT method 4) 1) true
-          :else (let [count (executions b at)]
-                  (cond (<= size 6) true
-                        (= count 0) false
-                        (<= size SMALL) true
-                        :else (and (<= size LARGE) (> count OFTEN)))))))
+          (<= size 6) true
+          (> size LARGE) false
+          :else (let [count (executions b at)
+                      entered (entries b)]
+                  (cond (= count 0) false
+                        (or (< count 0) (<= entered 0)) (or (<= size SMALL) (> count OFTEN-UNCOUNTED))
+                        (<= size SMALL) (>= (* count SELDOM) entered)
+                        :else (>= (* count OFTEN) entered))))))
 
 ;;; How often the call at `at` was run. What a LambdaForm was made for shares its method with
 ;;; the like of it: its call is as frequent as that of it.
@@ -90,6 +99,22 @@
   (if (and (.form (.method b)) (inlined? b))
       (executions (.caller b) (.call-at b))
       (ask/ask (.asker b) ask/EXECUTIONS (.handle (.method b)) at)))
+
+;;; How often the method whose calls `executions` counts was entered: as often as the first
+;;; instruction was run that HotSpot counts, if that is before any way parts or meets. -1 if
+;;; there is none, or the method begins with a loop.
+(defn entries [(b (ptr Build))] (-> i64)
+  (if (and (.form (.method b)) (inlined? b))
+      (entries (.caller b))
+      (let [n (len (.leaders b))
+            (mut at) 0
+            (mut count) -1]
+        (unless (loops/head? (field b loops) 0)
+          (while (and (< at n) (< count 0))
+            (set! count (ask/ask (.asker b) ask/EXECUTIONS (.handle (.method b)) at))
+            (set! at (bc/next-at (code-of b) at))
+            (when (and (< at n) (get (.leaders b) at)) (set! at n))))
+        count)))
 
 ;;; How many methods this one is inlined into, but for those of LambdaForms; and how many are.
 (defn deep [(b (ptr Build))] (-> i64) (if (inlined? b) (+ (if (.form (.method b)) 0 1) (deep (.caller b))) 0))
