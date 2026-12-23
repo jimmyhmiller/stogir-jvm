@@ -8,7 +8,7 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native-backend.target" :as target)
-(target/machine-pick (import "jvm.a64" :as cpu) (import "jvm.x64" :as cpu))
+(target/machine-pick a64 (import "jvm.a64" :as cpu) x64 (import "jvm.x64" :as cpu))
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
 (import "jvm.link" :as link)

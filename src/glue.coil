@@ -24,7 +24,7 @@
 (import "native-backend.jit.code" :as code)
 (import "native-backend.jit.maps" :as maps)
 (import "native-backend.target" :as target)
-(target/machine-pick (import "jvm.a64" :as cpu) (import "jvm.x64" :as cpu))
+(target/machine-pick a64 (import "jvm.a64" :as cpu) x64 (import "jvm.x64" :as cpu))
 (import "jvm.jni" :as jni)
 (import "jvm.ask" :as ask)
 (import "jvm.bytecode" :as bc)
